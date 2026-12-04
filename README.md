@@ -99,6 +99,8 @@ node setup.mjs init
 
 ### 查看版本、在线更新和回滚
 
+在控制面板的「设置 → 环境与版本」查看当前 Bridge 版本。点击「检查更新」获取最新稳定版，发现新版本时可以查看发布说明。通过 Windows 安装包安装的用户可以复制升级命令，在退出两端宿主和独立控制面板后执行。
+
 ```powershell
 $bridge = Join-Path $env:LOCALAPPDATA 'LocalAgentBridge\install\launcher.mjs'
 node --experimental-strip-types $bridge setup version
@@ -119,12 +121,12 @@ node --experimental-strip-types $bridge setup rollback
 
 首次在项目中发起委派时，Bridge 会自动启动本地控制面板（支持应用内侧栏浏览器的客户端会自动打开，其余客户端会直接提供可点击的本地链接）。你也可以随时在对话中说「打开 Bridge 控制面板」，或运行 `node --experimental-strip-types $bridge dashboard`。从源码安装可直接运行 `node dashboard.mjs`。
 
-面板提供以下功能（全部本地执行，**0 模型额度**）：
+面板提供以下功能，均消耗 **0 模型额度**：
 
 1. **委派子对话查看器（主页）**：按最近活动浏览双端委派记录，清晰区分委派请求与完整回复，展示双方使用的模型、推理强度与上下文 Token 占比。
 2. **配置设置**：可视化选择 Antigravity 与 Codex 的默认模型及推理强度、开关项目规范文档提示，并编辑**跨项目共享偏好**（例如回复语言、代码审查重点，仅在新建对话时生效）。
 3. **会话绑定管理**：查看各项目的续聊绑定，支持一键重置或单独调整某个会话的模型/强度。
-4. **环境与版本体检**：查看各依赖状态、清理异常残留锁，并可在需要时一键配置独立的 Codex `app-server` 登录目录。
+4. **环境与版本体检**：查看 Bridge 版本、检查更新、查看依赖状态和清理异常残留锁，并可在需要时一键配置独立的 Codex `app-server` 登录目录。
 5. **运行日志**：仅记录时间、耗时、状态等元数据，**绝不落盘你的提问正文或模型回复**。
 
 ---

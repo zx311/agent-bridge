@@ -709,6 +709,9 @@ test('local Web Dashboard enforces token/origin auth, saves config, manages bind
   assert.doesNotMatch(dashboardHtml, /\bsession-tags\b/);
   assert.match(dashboardHtml, /<section id="view-transcripts">/);
   assert.match(dashboardHtml, /<section id="view-doctor"[^>]*\bhidden\b/);
+  assert.match(dashboardHtml, /id="bridge-version"/);
+  assert.match(dashboardHtml, /id="btn-check-update"[^>]*>检查更新/);
+  assert.match(dashboardHtml, /id="release-status" role="status"/);
   for (const id of ['tx-show-tools', 'tx-show-system']) {
     const toggle = dashboardHtml.match(new RegExp(`<input\\b[^>]*id="${id}"[^>]*>`))?.[0];
     assert.ok(toggle);
@@ -823,6 +826,60 @@ test('local Web Dashboard enforces token/origin auth, saves config, manages bind
   assert.equal(reset.status, 200);
   const after = await (await fetch(dash.origin + '/api/bindings', {headers: {Cookie: cookie}})).json();
   assert.equal(after.bindings.length, 0);
+});
+
+test('dashboard shows the installed version and checks releases only on an authenticated same-origin request', async t => {
+  const {version: current} = JSON.parse(await fs.readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  const latest = `${Number(current.split('.')[0]) + 1}.0.0`;
+  const results = [
+    Response.json({tag_name: 'v' + current}),
+    new Response(null, {status: 503}),
+    Response.json({
+      tag_name: 'v' + latest,
+      html_url: 'https://example.invalid/not-the-release',
+      assets: ['local-agent-bridge-update.json.gz', 'local-agent-bridge-update.sig'].map(name => ({name}))
+    })
+  ];
+  let requests = 0;
+  const dash = await startDashboard({
+    releaseFetch: async url => {
+      assert.equal(url, 'https://api.github.com/repos/zx311/agent-bridge/releases/latest');
+      return results[requests++];
+    }
+  });
+  t.after(() => dash.close());
+
+  const versionUrl = dash.origin + '/api/version';
+  const checkUrl = versionUrl + '/check';
+  const auth = {'X-Bridge-Token': dash.token};
+  const check = (origin?: string) => fetch(checkUrl, {
+    method: 'POST', headers: {...auth, ...(origin ? {Origin: origin} : {})}
+  });
+  assert.equal((await fetch(versionUrl)).status, 401);
+  assert.equal((await fetch(checkUrl, {method: 'POST', headers: {Origin: dash.origin}})).status, 401);
+  assert.equal((await check('https://example.invalid')).status, 403);
+  assert.equal((await check()).status, 403);
+  assert.equal((await fetch(checkUrl, {headers: auth})).status, 404);
+  const local = await (await fetch(versionUrl, {headers: auth})).json();
+  assert.equal(local.current, current);
+  assert.equal(requests, 0);
+
+  const upToDate = await check(dash.origin);
+  assert.equal(upToDate.status, 200);
+  assert.deepEqual(await upToDate.json(), {
+    ...local, latest: current, updateAvailable: false,
+    releaseUrl: `https://github.com/zx311/agent-bridge/releases/tag/v${current}`
+  });
+  const unavailable = await check(dash.origin);
+  assert.equal(unavailable.status, 502);
+  assert.deepEqual(await unavailable.json(), {error: 'update_check_failed'});
+  const available = await check(dash.origin);
+  assert.equal(available.status, 200);
+  assert.deepEqual(await available.json(), {
+    ...local, latest, updateAvailable: true,
+    releaseUrl: `https://github.com/zx311/agent-bridge/releases/tag/v${latest}`
+  });
+  assert.equal(requests, 3);
 });
 
 test('MCP open_dashboard starts loopback dashboard and shuts down cleanly on close', async () => {

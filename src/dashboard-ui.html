@@ -172,6 +172,10 @@
       font-weight: 600;
     }
     .panel-body { padding: 16px; }
+    .release-details { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+    .release-details a { color: var(--accent); }
+    .release-instructions { margin: 10px 0 0; }
+    .release-command { display: block; margin-top: 6px; overflow-wrap: anywhere; }
 
     .badge {
       display: inline-flex;
@@ -601,6 +605,23 @@
           <div class="head-actions">
             <button type="button" class="btn primary" id="btn-refresh-doctor">重新检测环境</button>
             <button type="button" class="btn" id="btn-clear-lock">清理过期死锁</button>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <span>Bridge 版本 <strong class="mono" id="bridge-version">…</strong></span>
+            <button type="button" class="btn small" id="btn-check-update">检查更新</button>
+          </div>
+          <div class="panel-body" id="release-result" hidden>
+            <div class="release-details">
+              <span id="release-status" role="status"></span>
+              <a id="release-link" target="_blank" rel="noopener noreferrer" hidden>发布说明</a>
+              <button type="button" class="btn small" id="btn-copy-update" hidden>复制升级命令</button>
+            </div>
+            <p class="muted release-instructions" id="release-managed-help" hidden>
+              等委派结束后退出 Codex、Antigravity 和单独打开的控制面板，再把下面的命令粘贴到 PowerShell。
+              <code class="mono release-command" id="release-command">node --experimental-strip-types "$env:LOCALAPPDATA\LocalAgentBridge\install\launcher.mjs" setup update --apply</code>
+            </p>
           </div>
         </div>
         <div id="doctor-alerts"></div>
@@ -1057,7 +1078,10 @@
           if (btn.dataset.view === name) btn.setAttribute('aria-current', 'page');
           else btn.removeAttribute('aria-current');
         });
-        if (name === 'doctor') loadDoctor(false);
+        if (name === 'doctor') {
+          loadDoctor(false);
+          loadBridgeVersion();
+        }
         if (name === 'config') loadConfig();
         if (name === 'bindings') loadBindings();
         if (name === 'transcripts') loadTranscriptList();
@@ -1108,6 +1132,48 @@
           syncFieldAria(node, false);
         });
       });
+
+      // Bridge version
+      const bridgeVersion = document.getElementById('bridge-version');
+      const checkUpdateButton = document.getElementById('btn-check-update');
+      const releaseResult = document.getElementById('release-result');
+      const releaseStatus = document.getElementById('release-status');
+      const releaseLink = document.getElementById('release-link');
+      const releaseManagedHelp = document.getElementById('release-managed-help');
+      const copyUpdateButton = document.getElementById('btn-copy-update');
+
+      async function loadBridgeVersion() {
+        try {
+          const release = await api('/api/version');
+          bridgeVersion.textContent = 'v' + release.current;
+        } catch {
+          if (bridgeVersion.textContent === '…') bridgeVersion.textContent = '读取失败';
+        }
+      }
+
+      checkUpdateButton.addEventListener('click', async () => {
+        checkUpdateButton.disabled = true;
+        releaseResult.hidden = false;
+        releaseLink.hidden = releaseManagedHelp.hidden = copyUpdateButton.hidden = true;
+        releaseStatus.textContent = '正在检查更新…';
+        try {
+          const release = await api('/api/version/check', {method: 'POST'});
+          bridgeVersion.textContent = 'v' + release.current;
+          if (release.updateAvailable) {
+            releaseStatus.textContent = '发现新版本 v' + release.latest;
+            releaseLink.href = release.releaseUrl;
+            releaseLink.hidden = false;
+            releaseManagedHelp.hidden = copyUpdateButton.hidden = !release.managed;
+          } else {
+            releaseStatus.textContent = release.current === release.latest ? '当前已是最新稳定版' : '最新公开版本为 v' + release.latest;
+          }
+        } catch {
+          releaseStatus.textContent = '检查更新失败，请稍后重试。';
+        } finally {
+          checkUpdateButton.disabled = false;
+        }
+      });
+      copyUpdateButton.addEventListener('click', () => copyText(document.getElementById('release-command').textContent));
 
       // Doctor view
       async function loadDoctor(refresh = false) {

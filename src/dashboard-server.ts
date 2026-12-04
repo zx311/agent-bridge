@@ -11,7 +11,9 @@ import {session} from './bridge.ts';
 import {readSharedInstructions, writeSharedInstructions, sharedInstructionsPath, SHARED_INSTRUCTIONS_MAX_CHARS} from './instructions.ts';
 import {listTranscripts, readTranscript, type TranscriptProvider, type TranscriptRoots} from './transcripts.ts';
 import {discoverModels, readCodexContextWindows} from './models.ts';
-import {bridgeConfig} from '../launcher.mjs';
+import {bridgeConfig, isManaged} from '../launcher.mjs';
+import {repository} from './release-format.mjs';
+import {checkForRelease, versionOf} from './release-update.ts';
 
 const uiHtmlPath = fileURLToPath(new URL('./dashboard-ui.html', import.meta.url));
 const offlineWorkerPath = fileURLToPath(new URL('./dashboard-worker.js', import.meta.url));
@@ -28,6 +30,7 @@ export interface DashboardOptions {
   home?: string;
   appServerLogin?: typeof authenticateAppServerHome;
   discoverModels?: typeof discoverModels;
+  releaseFetch?: typeof fetch;
 }
 
 export interface DashboardHandle {
@@ -135,6 +138,7 @@ export async function startDashboard(options: DashboardOptions = {}): Promise<Da
 
   let cachedDoctor: Awaited<ReturnType<typeof runDoctor>> | undefined;
   let cachedModels: ReturnType<typeof discoverModels> | undefined;
+  let releaseCheck: ReturnType<typeof latestRelease> | undefined;
   let appServerSetup: AbortController | undefined;
   let actualPort = options.port ?? 0;
   let configWrites = Promise.resolve();
@@ -142,6 +146,16 @@ export async function startDashboard(options: DashboardOptions = {}): Promise<Da
     const pending = configWrites.then(update);
     configWrites = pending.then(() => {}, () => {});
     return pending;
+  }
+
+  async function currentRelease() {
+    return {current: await versionOf(repoRootDefault), managed: isManaged(repoRootDefault)};
+  }
+
+  async function latestRelease() {
+    const {current, managed} = await currentRelease();
+    const result = await checkForRelease(current, options.releaseFetch);
+    return {...result, managed, releaseUrl: `https://github.com/${repository}/releases/tag/v${result.latest}`};
   }
 
   const instructionsResponse = (enabled: boolean, saved: Awaited<ReturnType<typeof readSharedInstructions>>) => ({
@@ -232,6 +246,25 @@ export async function startDashboard(options: DashboardOptions = {}): Promise<Da
         return;
       }
 
+      if (pathname === '/api/version' && req.method === 'GET') {
+        json(res, 200, await currentRelease());
+        return;
+      }
+      if (pathname === '/api/version/check' && req.method === 'POST') {
+        if (!originHeader) {
+          json(res, 403, {error: 'forbidden_origin'});
+          return;
+        }
+        const pending = releaseCheck ??= latestRelease();
+        try {
+          json(res, 200, await pending);
+        } catch {
+          json(res, 502, {error: 'update_check_failed'});
+        } finally {
+          if (releaseCheck === pending) releaseCheck = undefined;
+        }
+        return;
+      }
       if (pathname === '/api/doctor' && req.method === 'GET') {
         cachedDoctor ??= await runDoctor({repoRoot, state, configPath, home: options.home});
         json(res, 200, cachedDoctor);
