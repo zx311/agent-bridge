@@ -1,0 +1,39 @@
+name: Windows release
+
+on:
+  push:
+    tags: ['v*']
+
+jobs:
+  release:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.14.0'
+      - run: node --experimental-strip-types --test test/bridge.test.ts
+      - run: node scripts/release.mjs pack
+        env:
+          BRIDGE_RELEASE_SIGNING_KEY: ${{ secrets.BRIDGE_RELEASE_SIGNING_KEY }}
+      - name: Create Windows ZIP
+        shell: pwsh
+        run: |
+          $zip = "release-out/local-agent-bridge-${env:GITHUB_REF_NAME}-windows.zip"
+          [System.IO.Compression.ZipFile]::CreateFromDirectory((Resolve-Path release-out/windows), [IO.Path]::GetFullPath($zip))
+          node scripts/release.mjs hash $zip | Set-Content -Encoding utf8 "release-out/SHA256SUMS.txt"
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $notes = git log -1 --format=%B
+          $notes | Set-Content -Encoding utf8 release-out/notes.md
+          gh release create $tag --verify-tag --draft --title "Local Agent Bridge $tag" --notes-file release-out/notes.md "release-out/local-agent-bridge-$tag-windows.zip" release-out/local-agent-bridge-update.json.gz release-out/local-agent-bridge-update.sig release-out/SHA256SUMS.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          gh release edit $tag --draft=false

@@ -1,0 +1,17 @@
+{
+  "name": "local-agent-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.14.0"
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types --test test/bridge.test.ts",
+    "doctor": "node setup.mjs doctor",
+    "setup": "node setup.mjs init",
+    "dashboard": "node dashboard.mjs",
+    "install-plugin": "node install-plugin.mjs install",
+    "uninstall-plugin": "node install-plugin.mjs uninstall"
+  }
+}

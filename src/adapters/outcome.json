@@ -1,0 +1,41 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "taskStatus": {
+      "type": "string",
+      "enum": [
+        "completed",
+        "partial",
+        "blocked"
+      ]
+    },
+    "answer": {
+      "description": "Complete answer for the transcript, including findings and evidence.",
+      "type": "string"
+    },
+    "summary": {
+      "type": "string",
+      "description": "Concise handoff to the host. Preserve decisions, requested deliverables, blockers and next actions. For a short answer reuse the answer."
+    },
+    "testsRun": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "untested": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "required": [
+    "taskStatus",
+    "answer",
+    "summary",
+    "testsRun",
+    "untested"
+  ]
+}

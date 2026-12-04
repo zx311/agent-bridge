@@ -1,0 +1,11 @@
+{
+  "codex": "",
+  "agy": "",
+  "agyModel": null,
+  "agyEffort": null,
+  "adapter": "auto",
+  "defaultModel": null,
+  "defaultEffort": null,
+  "projectInstructions": "paths",
+  "sharedInstructionsEnabled": true
+}
