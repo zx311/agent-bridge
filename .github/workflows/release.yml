@@ -31,7 +31,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22.14.0'
-      - run: node --experimental-strip-types --test test/bridge.test.ts
+      - name: Run the offline suite
+        shell: pwsh
+        run: |
+          $runnerTemp = node -p "require('node:fs').realpathSync.native(process.env.RUNNER_TEMP)"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $testTemp = Join-Path $runnerTemp 'bridge-offline'
+          [void][System.IO.Directory]::CreateDirectory($testTemp)
+          $env:TEMP = $testTemp
+          $env:TMP = $testTemp
+          node --experimental-strip-types --test test/bridge.test.ts
       - run: node scripts/release.mjs pack
         env:
           BRIDGE_RELEASE_SIGNING_KEY: ${{ secrets.BRIDGE_RELEASE_SIGNING_KEY }}
