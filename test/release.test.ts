@@ -34,7 +34,7 @@ test('public snapshots contain the install template and offline tests without pr
 test('updates use stable GitHub releases and require both assets for a newer version', async () => {
   const assets = [bundleName, signatureName].map(name => ({name}));
   const github = async url => {
-    assert.equal(url, 'https://api.github.com/repos/zx311/local-agent-bridge/releases/latest');
+    assert.equal(url, 'https://api.github.com/repos/zx311/agent-bridge/releases/latest');
     return Response.json({tag_name: 'v0.9.0', assets});
   };
   assert.deepEqual(await checkForRelease('0.2.0', github), {current: '0.2.0', latest: '0.9.0', updateAvailable: true});

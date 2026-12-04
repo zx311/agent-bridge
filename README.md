@@ -86,7 +86,7 @@
 
 ## 快速开始
 
-从 [GitHub Releases](https://github.com/zx311/local-agent-bridge/releases/latest) 下载 Windows ZIP 并解压。在解压目录打开 PowerShell，运行：
+从 [GitHub Releases](https://github.com/zx311/agent-bridge/releases/latest) 下载 Windows ZIP 并解压。在解压目录打开 PowerShell，运行：
 
 ```powershell
 node setup.mjs doctor

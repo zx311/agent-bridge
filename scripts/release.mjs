@@ -81,7 +81,8 @@ async function pack(target) {
   if (!key) throw Error('Release signing key required');
   const files = await readRuntime(source);
   const version = JSON.parse(files.get('package.json').toString()).version;
-  if (!validVersion(version) || (process.env.GITHUB_REF_TYPE === 'tag' && process.env.GITHUB_REF_NAME !== 'v' + version)) {
+  const tag = process.env.RELEASE_TAG || (process.env.GITHUB_REF_TYPE === 'tag' ? process.env.GITHUB_REF_NAME : '');
+  if (!validVersion(version) || (tag && tag !== 'v' + version)) {
     throw Error('Release tag must match package.json');
   }
   const [bundle, signature] = makeBundle(version, files, key);

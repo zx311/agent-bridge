@@ -2,7 +2,7 @@ import {createPublicKey, verify} from 'node:crypto';
 import {gunzipSync} from 'node:zlib';
 import {validVersion} from '../launcher.mjs';
 
-export const repository = 'zx311/local-agent-bridge';
+export const repository = 'zx311/agent-bridge';
 export const bundleName = 'local-agent-bridge-update.json.gz';
 export const signatureName = 'local-agent-bridge-update.sig';
 export const publicKey = createPublicKey({
