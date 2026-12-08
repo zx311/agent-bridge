@@ -346,7 +346,7 @@ export async function inspectPluginStatus(
   home = os.homedir(),
   invoke = run
 ): Promise<{status: 'installed' | 'outdated' | 'absent'; dir: string; command?: string; reason?: string}> {
-  const dir = path.join(home, '.gemini', 'config', 'plugins', 'local-codex-bridge');
+  const dir = path.join(home, '.gemini', 'config', 'plugins', 'agydex');
   const manifest = await fs.readFile(path.join(dir, 'plugin.json'), 'utf8').catch(() => null);
   const mcpRaw = await fs.readFile(path.join(dir, 'mcp_config.json'), 'utf8').catch(() => null);
   const agent = await fs.readFile(path.join(dir, 'agents', 'sub-codex.md'), 'utf8').catch(() => null);
@@ -425,7 +425,7 @@ export async function runDoctor(options: {
 
   let codexMcp: DoctorReport['codexMcp'] = {registered: false, status: 'codex_unavailable'};
   if (codexExe) {
-    const res = await invoke(codexExe, ['mcp', 'get', 'local-codex-bridge', '--json'], '', os.tmpdir(), childEnv('doctor'), 8000).catch(() => undefined);
+    const res = await invoke(codexExe, ['mcp', 'get', 'agydex', '--json'], '', os.tmpdir(), childEnv('doctor'), 8000).catch(() => undefined);
     if (res && res.exitCode === 0) {
       try {
         const reg = JSON.parse(res.stdout);

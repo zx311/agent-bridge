@@ -5,7 +5,7 @@ import {fileURLToPath} from 'node:url';
 
 const [major, minor] = process.versions.node.split('.').map(Number);
 if (major < 22 || (major === 22 && minor < 14)) {
-  console.error(`Local Agent Bridge requires Node.js >= 22.14.0 (current: ${process.versions.node}). Switch with your version manager or run using a Node >= 22.14.0 executable.`);
+  console.error(`AgyDex requires Node.js >= 22.14.0 (current: ${process.versions.node}). Switch with your version manager or run using a Node >= 22.14.0 executable.`);
   process.exit(1);
 }
 

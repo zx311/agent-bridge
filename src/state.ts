@@ -39,7 +39,7 @@ export interface Binding {
   paths?: string[];
 }
 export type Bindings = Record<string, Binding>;
-export const stateDir = () => path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'LocalAgentBridge');
+export const stateDir = () => path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'AgyDex');
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 export const canonical = (value: string) => process.platform === 'win32' ? value.toLowerCase() : value;
 export const bindingKey = (scope: Scope, conversation: string, root: string, provider: Provider = 'codex') =>
@@ -168,7 +168,7 @@ export async function writeBindings(state: string, records: Bindings) {
 }
 
 function pipeEndpoint(prefix: string, id: string) {
-  return (process.platform === 'win32' ? '\\\\.\\pipe\\LocalAgentBridge-' : '\0LocalAgentBridge-') + prefix + id;
+  return (process.platform === 'win32' ? '\\\\.\\pipe\\AgyDex-' : '\0AgyDex-') + prefix + id;
 }
 
 async function stateKey(state: string) {

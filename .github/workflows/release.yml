@@ -71,7 +71,7 @@ jobs:
       - name: Create Windows ZIP
         shell: pwsh
         run: |
-          $zip = "release-out/local-agent-bridge-${env:RELEASE_TAG}-windows.zip"
+          $zip = "release-out/agydex-${env:RELEASE_TAG}-windows.zip"
           [System.IO.Compression.ZipFile]::CreateFromDirectory((Resolve-Path release-out/windows), [IO.Path]::GetFullPath($zip))
           $hash = node scripts/release.mjs hash $zip
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -84,6 +84,6 @@ jobs:
           $tag = $env:RELEASE_TAG
           $notes = git log -1 --format=%B
           $notes | Set-Content -Encoding utf8 release-out/notes.md
-          gh release create $tag --verify-tag --draft --title "Local Agent Bridge $tag" --notes-file release-out/notes.md "release-out/local-agent-bridge-$tag-windows.zip" release-out/local-agent-bridge-update.json.gz release-out/local-agent-bridge-update.sig release-out/SHA256SUMS.txt
+          gh release create $tag --verify-tag --draft --title "AgyDex $tag" --notes-file release-out/notes.md "release-out/agydex-$tag-windows.zip" release-out/agydex-update.json.gz release-out/agydex-update.sig release-out/SHA256SUMS.txt
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           gh release edit $tag --draft=false

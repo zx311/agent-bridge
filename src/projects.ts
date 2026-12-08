@@ -91,7 +91,7 @@ export async function inspectPaths(root: string, names: string[], scratch: boole
   }
   return [...new Set(files)].sort();
 }
-export const scratchParent = () => path.join(os.homedir(), 'Documents', 'LocalAgentBridge', 'workspaces');
+export const scratchParent = () => path.join(os.homedir(), 'Documents', 'AgyDex', 'workspaces');
 export async function createScratch(root: string, files: string[], parent: string) {
   await fs.mkdir(parent, {recursive: true});
   const dir = await fs.mkdtemp(path.join(parent, 'run-'));

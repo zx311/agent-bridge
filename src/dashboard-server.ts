@@ -19,7 +19,7 @@ const uiHtmlPath = fileURLToPath(new URL('./dashboard-ui.html', import.meta.url)
 const repoRootDefault = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const launchLifetimeMs = 5 * 60 * 1000;
 const maxLaunchTickets = 8;
-export const dashboardPath = '/local-agent-bridge/';
+export const dashboardPath = '/agydex/';
 
 export interface DashboardOptions {
   port?: number;
@@ -247,7 +247,7 @@ export async function startDashboard(options: DashboardOptions = {}): Promise<Da
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store',
           'X-Content-Type-Options': 'nosniff',
-          'X-Local-Agent-Bridge': 'dashboard',
+          'X-AgyDex': 'dashboard',
           'Content-Security-Policy': `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'`
         });
         res.end(req.method === 'GET' ? renderSecuredHtml(uiHtml, token, nonce) : undefined);

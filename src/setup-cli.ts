@@ -19,7 +19,7 @@ const flags = new Set(args.filter(arg => arg.startsWith('-')));
 function formatDoctor(report: Awaited<ReturnType<typeof runDoctor>>) {
   const mark = (ok: boolean) => ok ? '[OK]' : '[!!]';
   const lines = [
-    `Local Agent Bridge — Environment Doctor (${report.checkedAt})`,
+    `AgyDex — Environment Doctor (${report.checkedAt})`,
     `  ${mark(report.node.ok)} Node.js        ${report.node.version} (required ${report.node.required}) — ${report.node.exe}`,
     `  ${mark(report.config.ok)} Config         adapter=${report.config.adapter}${report.config.reason ? ' (' + report.config.reason + ')' : ''}`,
     `  ${mark(report.codex.found && report.codex.compat?.status === 'verified')} Codex CLI      ${report.codex.found ? `${report.codex.compat?.version ?? 'unknown'} (${report.codex.compat?.status}${report.codex.reason ? ': ' + report.codex.reason : ''})` : `missing (${report.codex.reason})`}`,
@@ -64,8 +64,9 @@ async function deduplicateAgyMcp() {
   const stat = await fs.lstat(file);
   if (!stat.isFile()) return;
   const raw = JSON.parse(await fs.readFile(file, 'utf8'));
-  if (!raw?.mcpServers || !Object.hasOwn(raw.mcpServers, 'local-codex-bridge')) return;
-  delete raw.mcpServers['local-codex-bridge'];
+  const removed = ['agydex', 'local-codex-bridge'].filter(key => raw?.mcpServers && Object.hasOwn(raw.mcpServers, key));
+  if (!removed.length) return;
+  for (const key of removed) delete raw.mcpServers[key];
 
   const temporary = file + '.' + randomUUID() + '.tmp';
   try {
@@ -77,7 +78,7 @@ async function deduplicateAgyMcp() {
   } finally {
     await fs.rm(temporary, {force: true});
   }
-  console.log('Removed duplicate standalone local-codex-bridge entry from ~/.gemini/config/mcp_config.json.');
+  console.log(`Removed duplicate standalone ${removed.join('/')} entry from ~/.gemini/config/mcp_config.json.`);
 }
 
 async function setupInit() {
@@ -114,10 +115,10 @@ async function setupInit() {
     const mcpEntry = bridgeEntry(repoRoot);
     const nodeExe = resolvedNodeExe();
     const add = await run(codexExe, [
-      'mcp', 'add', 'local-codex-bridge', '--',
+      'mcp', 'add', 'agydex', '--',
       nodeExe, '--experimental-strip-types', mcpEntry, '--client=codex'
     ], '', repoRoot, childEnv('setup'), 15000);
-    if (add.exitCode === 0) console.log(`Registered local-codex-bridge MCP server in Codex CLI (${nodeExe}).`);
+    if (add.exitCode === 0) console.log(`Registered agydex MCP server in Codex CLI (${nodeExe}).`);
     else {
       process.exitCode = 1;
       console.warn('Could not register Codex MCP automatically:', add.stderr.trim() || `exit ${add.exitCode}`);
@@ -136,8 +137,8 @@ async function setupUninstall() {
     const config = await loadConfig().catch(() => ({}));
     const codexExe = await findCodex(config).catch(() => undefined);
     if (codexExe) {
-      const res = await run(codexExe, ['mcp', 'remove', 'local-codex-bridge'], '', repoRoot, childEnv('setup'), 10000);
-      console.log(res.exitCode === 0 ? 'Removed local-codex-bridge from Codex MCP.' : 'Codex MCP entry not present.');
+      const res = await run(codexExe, ['mcp', 'remove', 'agydex'], '', repoRoot, childEnv('setup'), 10000);
+      console.log(res.exitCode === 0 ? 'Removed agydex from Codex MCP.' : 'Codex MCP entry not present.');
     }
   }
 }
@@ -198,14 +199,14 @@ async function update() {
     console.log(JSON.stringify(status));
   } else {
     const detail = status.updateAvailable ? `${status.latest} is available. Use update --apply to install it.` : 'Up to date.';
-    console.log(`Local Agent Bridge ${current}. ${detail}`);
+    console.log(`AgyDex ${current}. ${detail}`);
   }
 }
 
 try {
   if (command === 'doctor') {
     const report = await runDoctor({repoRoot});
-    if (!flags.has('--json')) console.log(`Bridge version: ${await versionOf(repoRoot)}`);
+    if (!flags.has('--json')) console.log(`AgyDex version: ${await versionOf(repoRoot)}`);
     console.log(flags.has('--json') ? JSON.stringify(report, null, 2) : formatDoctor(report));
     if (!report.node.ok || !report.config.ok) process.exitCode = 1;
   } else if (command === 'init' || command === 'install') {

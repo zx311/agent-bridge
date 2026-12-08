@@ -827,7 +827,7 @@ test('local Web Dashboard enforces token/origin auth, saves config, manages bind
   assert.ok(dashboardHtml.includes(`<style nonce="${nonce}">`));
   assert.match(dashboardHtml, new RegExp(`<head>\\s*<meta name="bridge-token" content="${dash.token}">`));
   assert.doesNotMatch(csp1, /worker-src/);
-  assert.match(dashboardHtml, /Local Agent Bridge/);
+  assert.match(dashboardHtml, /AgyDex/);
   assert.match(dashboardHtml, /<meta name="color-scheme" content="dark">/);
   assert.doesNotMatch(dashboardHtml, /<aside\b[^>]*class="rail"/);
   assert.match(dashboardHtml, /<header class="app-topbar">/);
@@ -1035,13 +1035,13 @@ test('dashboard shows the installed version and checks releases only on an authe
     Response.json({
       tag_name: 'v' + latest,
       html_url: 'https://example.invalid/not-the-release',
-      assets: ['local-agent-bridge-update.json.gz', 'local-agent-bridge-update.sig'].map(name => ({name}))
+      assets: ['agydex-update.json.gz', 'agydex-update.sig'].map(name => ({name}))
     })
   ];
   let requests = 0;
   const dash = await startDashboard({
     releaseFetch: async url => {
-      assert.equal(url, 'https://api.github.com/repos/zx311/agent-bridge/releases/latest');
+      assert.equal(url, 'https://api.github.com/repos/zx311/agydex/releases/latest');
       return results[requests++];
     }
   });
@@ -1067,7 +1067,7 @@ test('dashboard shows the installed version and checks releases only on an authe
   assert.equal(upToDate.status, 200);
   assert.deepEqual(await upToDate.json(), {
     ...local, latest: current, updateAvailable: false,
-    releaseUrl: `https://github.com/zx311/agent-bridge/releases/tag/v${current}`
+    releaseUrl: `https://github.com/zx311/agydex/releases/tag/v${current}`
   });
   const unavailable = await check(dash.origin);
   assert.equal(unavailable.status, 502);
@@ -1076,7 +1076,7 @@ test('dashboard shows the installed version and checks releases only on an authe
   assert.equal(available.status, 200);
   assert.deepEqual(await available.json(), {
     ...local, latest, updateAvailable: true,
-    releaseUrl: `https://github.com/zx311/agent-bridge/releases/tag/v${latest}`
+    releaseUrl: `https://github.com/zx311/agydex/releases/tag/v${latest}`
   });
   assert.equal(requests, 3);
 });
@@ -1092,7 +1092,7 @@ test('MCP open_dashboard starts loopback dashboard and shuts down cleanly on clo
   const res = await read();
   assert.equal(res.result.isError, false);
   const body = JSON.parse(res.result.content[0].text);
-  assert.match(body.url, /^http:\/\/127\.0\.0\.1:\d+\/local-agent-bridge\/\?launch=[a-f0-9]{64}$/);
+  assert.match(body.url, /^http:\/\/127\.0\.0\.1:\d+\/agydex\/\?launch=[a-f0-9]{64}$/);
   assert.equal((await fetch(body.url, {redirect: 'manual'})).status, 302);
 });
 
@@ -1131,7 +1131,7 @@ test('dashboard exchanges launch tickets for path-scoped cookies with port-speci
   for (const headers of [auth, {Cookie: cookie}]) {
     const ready = await fetch(pageUrl, {method: 'HEAD', headers});
     assert.equal(ready.status, 200);
-    assert.equal(ready.headers.get('x-local-agent-bridge'), 'dashboard');
+    assert.equal(ready.headers.get('x-agydex'), 'dashboard');
     assert.equal(await ready.text(), '');
   }
   assert.equal((await fetch(pageUrl, {method: 'HEAD'})).status, 401);
@@ -1201,7 +1201,7 @@ test('dashboard CLI prints a redeemable launch link', {timeout: 10000}, async t 
       const text = await fs.readFile(log, 'utf8');
       const url = text.split(/\r?\n/).slice(0, -1).find(line => line.startsWith('http://'));
       if (url) {
-        assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/local-agent-bridge\/\?launch=[a-f0-9]{64}$/);
+        assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/agydex\/\?launch=[a-f0-9]{64}$/);
         assert.equal((await fetch(url, {redirect: 'manual'})).status, 302);
         return;
       }
@@ -1404,10 +1404,10 @@ test('inspectPluginStatus checks sub-codex, flags legacy codex-reviewer, and val
   const realNode = resolvedNodeExe();
   assert.equal((await inspectPluginStatus(repoRoot, base)).status, 'absent');
 
-  const pluginDir = path.join(base, '.gemini', 'config', 'plugins', 'local-codex-bridge');
+  const pluginDir = path.join(base, '.gemini', 'config', 'plugins', 'agydex');
   await fs.mkdir(path.join(pluginDir, 'agents'), {recursive: true});
   const sourceAgent = await fs.readFile(path.join(repoRoot, '.agents', 'agents', 'sub-codex.md'), 'utf8');
-  await fs.writeFile(path.join(pluginDir, 'plugin.json'), '{"name":"local-codex-bridge"}\n');
+  await fs.writeFile(path.join(pluginDir, 'plugin.json'), '{"name":"agydex"}\n');
   await fs.writeFile(path.join(pluginDir, 'agents', 'sub-codex.md'), sourceAgent);
   const writeMcp = (command?: string) => fs.writeFile(path.join(pluginDir, 'mcp_config.json'), JSON.stringify({
     mcpServers: {codex: {

@@ -451,7 +451,7 @@ test('MCP initialization, tool contracts, valid calls, parameter errors and canc
   send(1,'initialize',{protocolVersion:'2025-03-26'});
   const initRes = await read();
   const pkgVersion = JSON.parse(await fs.readFile(new URL('../package.json', import.meta.url), 'utf8')).version;
-  assert.equal(initRes.result.serverInfo.name,'local-codex-bridge');
+  assert.equal(initRes.result.serverInfo.name,'agydex');
   assert.equal(initRes.result.serverInfo.version,pkgVersion);
   send(2,'tools/list',{});
   const listedTools = (await read()).result.tools;

@@ -55,7 +55,7 @@ export async function checkForRelease(current: string, fetcher = fetch) {
     headers: {
       Accept: 'application/vnd.github+json',
       'X-GitHub-Api-Version': '2022-11-28',
-      'User-Agent': `LocalAgentBridge/${current}`
+      'User-Agent': `AgyDex/${current}`
     }
   });
   const metadata = JSON.parse(response.toString('utf8'));
@@ -73,7 +73,7 @@ export async function checkForRelease(current: string, fetcher = fetch) {
 export async function fetchRelease(version: string, fetcher = fetch) {
   if (!validVersion(version)) throw Error('invalid_release_version');
   const base = `https://github.com/${repository}/releases/download/v${version}/`;
-  const headers = {'User-Agent': `LocalAgentBridge/${version}`};
+  const headers = {'User-Agent': `AgyDex/${version}`};
   return await Promise.all([
     download(base + bundleName, downloadLimit, fetcher, {timeoutMs: 120_000, headers}),
     download(base + signatureName, 64, fetcher, {timeoutMs: 30_000, headers})
@@ -193,7 +193,7 @@ async function replaceActive(root: string, next: {current: string; previous: str
   const newLauncher = await fs.readFile(path.join(nextDir, 'launcher.mjs'));
   const launcherChanged = !oldLauncher || !oldLauncher.equals(newLauncher);
 
-  const plugin = path.join(home, '.gemini', 'config', 'plugins', 'local-codex-bridge');
+  const plugin = path.join(home, '.gemini', 'config', 'plugins', 'agydex');
   const registered = await fs.readFile(path.join(plugin, 'mcp_config.json'), 'utf8').then(data => {
     const args = JSON.parse(data)?.mcpServers?.codex?.args;
     return Array.isArray(args) && args.some(arg => typeof arg === 'string' &&

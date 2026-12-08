@@ -11,7 +11,7 @@ if (!Number.isInteger(port) || port < 0 || port > 65535) {
 }
 
 const {url: launchUrl, close} = await startDashboard({port});
-console.log('Local Agent Bridge Dashboard listening on:');
+console.log('AgyDex Dashboard listening on:');
 console.log(launchUrl);
 console.log('Press Ctrl+C to stop.');
 
