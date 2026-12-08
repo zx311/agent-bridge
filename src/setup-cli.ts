@@ -1,12 +1,13 @@
 import path from 'node:path';
 import os from 'node:os';
+import {randomUUID} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import * as fs from 'node:fs/promises';
 import {runDoctor, meetsMinNode} from './compat.ts';
-import {configureAppServerHome, findAgy, findCodex, loadConfig, saveConfig} from './config.ts';
+import {configureAppServerHome, findCodex, loadConfig, saveConfig} from './config.ts';
 import {childEnv, run} from './runner.ts';
 import {authenticateAppServerHome, defaultAppServerHome} from './app-server-setup.ts';
-import {bridgeConfig, bridgeEntry, installRoot, isManaged, readVersion} from '../launcher.mjs';
+import {bridgeConfig, bridgeEntry, installRoot, isManaged, readVersion, resolvedNodeExe} from '../launcher.mjs';
 import {bundleName, signatureName} from './release-format.mjs';
 import {checkForRelease, fetchRelease, rollback, stageRelease, versionOf} from './release-update.ts';
 
@@ -24,8 +25,8 @@ function formatDoctor(report: Awaited<ReturnType<typeof runDoctor>>) {
     `  ${mark(report.codex.found && report.codex.compat?.status === 'verified')} Codex CLI      ${report.codex.found ? `${report.codex.compat?.version ?? 'unknown'} (${report.codex.compat?.status}${report.codex.reason ? ': ' + report.codex.reason : ''})` : `missing (${report.codex.reason})`}`,
     `  ${mark(report.agy.found && report.agy.compat?.status === 'verified')} Antigravity    ${report.agy.found ? `${report.agy.compat?.version ?? 'unknown'} (${report.agy.compat?.status}${report.agy.reason ? ': ' + report.agy.reason : ''})` : `missing (${report.agy.reason})`}`,
     `  ${report.git.found ? '[OK]' : '[--]'} Git (optional) ${report.git.found ? (report.git.version || 'found') : 'not installed (optional: only used for Git delta summaries)'}`,
-    `  ${mark(report.plugin.status === 'installed')} AGY Plugin     ${report.plugin.status} (${report.plugin.dir})`,
-    `  ${mark(report.codexMcp.registered && report.codexMcp.status === 'configured')} Codex MCP      ${report.codexMcp.status}`,
+    `  ${mark(report.plugin.status === 'installed')} AGY Plugin     ${report.plugin.status}${report.plugin.reason ? ` (${report.plugin.reason})` : ''} (${report.plugin.dir})`,
+    `  ${mark(report.codexMcp.registered && report.codexMcp.status === 'configured')} Codex MCP      ${report.codexMcp.status}${report.codexMcp.reason ? ` (${report.codexMcp.reason})` : ''}`,
     `  ${mark(report.lock.status === 'free')} State Lock     ${report.lock.status}${report.lock.pid ? ` (pid ${report.lock.pid})` : ''}`
   ];
   if (report.codex.compat?.versionChanged) {
@@ -36,14 +37,47 @@ function formatDoctor(report: Awaited<ReturnType<typeof runDoctor>>) {
     const c = report.agy.compat.versionChanged;
     lines.push(`  [INFO] Antigravity updated: ${c.from} -> ${c.to} (CLI contract re-verified at ${c.detectedAt})`);
   }
+  const nodeIssues = [
+    report.plugin.reason ? `AGY Plugin: ${report.plugin.reason}` : '',
+    report.codexMcp.reason ? `Codex MCP: ${report.codexMcp.reason}` : ''
+  ].filter(Boolean);
+  if (nodeIssues.length) {
+    lines.push(`  [WARN] Registered Node path needs refresh (${nodeIssues.join('; ')}). Re-run setup init with Node >= 22.14.0 to pin the resolved executable.`);
+  }
   return lines.join('\n');
 }
 
 async function runPluginInstaller(action: 'install' | 'uninstall') {
   const script = path.join(repoRoot, 'install-plugin.mjs');
-  const res = await run(process.execPath, [script, action], '', repoRoot, childEnv('setup'), 15000);
+  const res = await run(resolvedNodeExe(), [script, action], '', repoRoot, childEnv('setup'), 15000);
   if (res.exitCode !== 0) throw Error(res.stderr.trim() || `plugin_${action}_failed`);
   return res.stdout.trim();
+}
+
+async function deduplicateAgyMcp() {
+  const gemini = path.join(os.homedir(), '.gemini');
+  const config = path.join(gemini, 'config');
+  const file = path.join(config, 'mcp_config.json');
+  for (const dir of [gemini, config]) {
+    if (!(await fs.lstat(dir))?.isDirectory()) return;
+  }
+  const stat = await fs.lstat(file);
+  if (!stat.isFile()) return;
+  const raw = JSON.parse(await fs.readFile(file, 'utf8'));
+  if (!raw?.mcpServers || !Object.hasOwn(raw.mcpServers, 'local-codex-bridge')) return;
+  delete raw.mcpServers['local-codex-bridge'];
+
+  const temporary = file + '.' + randomUUID() + '.tmp';
+  try {
+    await fs.writeFile(temporary, JSON.stringify(raw, null, 2) + '\n', {flag: 'wx', mode: stat.mode & 0o777});
+    const current = await fs.lstat(file);
+    if (!current.isFile() || current.ino !== stat.ino || current.size !== stat.size ||
+        current.mtimeMs !== stat.mtimeMs || current.ctimeMs !== stat.ctimeMs) return;
+    await fs.rename(temporary, file);
+  } finally {
+    await fs.rm(temporary, {force: true});
+  }
+  console.log('Removed duplicate standalone local-codex-bridge entry from ~/.gemini/config/mcp_config.json.');
 }
 
 async function setupInit() {
@@ -52,39 +86,42 @@ async function setupInit() {
     process.exitCode = 1;
     return;
   }
-  const existing = await loadConfig().catch(() => ({}));
-  const next = {...existing};
-  if (!next.adapter) next.adapter = 'auto';
+  const next = await loadConfig();
+  next.adapter ??= 'auto';
+  if (flags.has('--force')) {
+    for (const key of ['codex', 'agy'] as const) {
+      const pinned = next[key];
+      if (!pinned) continue;
+      try { await fs.stat(pinned); }
+      catch (error) {
+        if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+        delete next[key];
+      }
+    }
+  }
   const codexExe = await findCodex(next).catch(() => undefined);
-  const agyExe = await findAgy(next).catch(() => undefined);
-  if (codexExe && (!next.codex || flags.has('--force'))) next.codex = codexExe;
-  if (agyExe && (!next.agy || flags.has('--force'))) next.agy = agyExe;
   await saveConfig(next);
-  console.log('Saved config.local.json (portable auto-discovered paths).');
+  console.log('Saved config.local.json.');
 
   if (!flags.has('--skip-agy')) {
     console.log(await runPluginInstaller('install'));
-    // Remove duplicate standalone entry if present in ~/.gemini/config/mcp_config.json
-    const userMcpPath = path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json');
-    try {
-      const raw = JSON.parse(await fs.readFile(userMcpPath, 'utf8'));
-      if (raw?.mcpServers?.['local-codex-bridge']) {
-        delete raw.mcpServers['local-codex-bridge'];
-        await fs.writeFile(userMcpPath, JSON.stringify(raw, null, 2) + '\n', 'utf8');
-        console.log('Removed duplicate standalone local-codex-bridge entry from ~/.gemini/config/mcp_config.json.');
-      }
-    } catch { /* No standalone mcp_config.json to deduplicate. */ }
+    await deduplicateAgyMcp().catch(error => {
+      if (error.code !== 'ENOENT') console.warn('Could not deduplicate AGY MCP config:', error.code ?? error.name);
+    });
   }
 
   if (!flags.has('--skip-codex') && codexExe) {
     const mcpEntry = bridgeEntry(repoRoot);
-    await run(codexExe, ['mcp', 'remove', 'local-codex-bridge'], '', repoRoot, childEnv('setup'), 10000).catch(() => {});
+    const nodeExe = resolvedNodeExe();
     const add = await run(codexExe, [
       'mcp', 'add', 'local-codex-bridge', '--',
-      process.execPath, '--experimental-strip-types', mcpEntry, '--client=codex'
+      nodeExe, '--experimental-strip-types', mcpEntry, '--client=codex'
     ], '', repoRoot, childEnv('setup'), 15000);
-    if (add.exitCode === 0) console.log('Registered local-codex-bridge MCP server in Codex CLI.');
-    else console.warn('Could not register Codex MCP automatically:', add.stderr.trim() || `exit ${add.exitCode}`);
+    if (add.exitCode === 0) console.log(`Registered local-codex-bridge MCP server in Codex CLI (${nodeExe}).`);
+    else {
+      process.exitCode = 1;
+      console.warn('Could not register Codex MCP automatically:', add.stderr.trim() || `exit ${add.exitCode}`);
+    }
   }
 
   const report = await runDoctor({repoRoot});
@@ -108,7 +145,8 @@ async function setupUninstall() {
 async function setupAppServer() {
   const configured = await configureAppServerHome(repoRoot,defaultAppServerHome(),(home,config) =>
     authenticateAppServerHome(home,config,{
-      onTerminalLogin: dir => console.log(`Sign in to ChatGPT in the browser for this Codex home\n${dir}`)
+      onTerminalLogin: dir => console.log(`Sign in to ChatGPT in the browser for this Codex home\n${dir}`),
+      onSandboxSetup: dir => console.log(`Setting up the elevated Windows sandbox. Approve the Windows prompt if shown.\n${dir}`)
     }));
   console.log(`Saved appServerHome (${configured.adapter})\n${configured.appServerHome}`);
 }
@@ -138,7 +176,7 @@ async function initialize() {
       await saveConfig(await loadConfig(source), target);
     }
   }});
-  const result = await run(process.execPath, ['--experimental-strip-types', path.join(root, 'launcher.mjs'),
+  const result = await run(resolvedNodeExe(), ['--experimental-strip-types', path.join(root, 'launcher.mjs'),
     'setup', 'init', ...[...flags].filter(flag => !flag.startsWith('--config='))], '', root, childEnv('setup'), 60_000);
   if (result.stdout.trim()) console.log(result.stdout.trim());
   if (result.stderr.trim()) console.error(result.stderr.trim());

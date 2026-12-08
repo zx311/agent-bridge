@@ -5,20 +5,20 @@ import * as fs from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 import {configureAppServerHome, loadConfig, saveConfig} from './config.ts';
 import {authenticateAppServerHome, defaultAppServerHome} from './app-server-setup.ts';
-import {clearStaleLock, runDoctor} from './compat.ts';
-import {readBindings, stateDir} from './state.ts';
+import {clearStaleLock, dismissVersionChanges, runDoctor, versionChangeExpired} from './compat.ts';
+import {readActiveRuns, readBindings, stateDir, withBindingsLock} from './state.ts';
 import {session} from './bridge.ts';
 import {readSharedInstructions, writeSharedInstructions, sharedInstructionsPath, SHARED_INSTRUCTIONS_MAX_CHARS} from './instructions.ts';
 import {listTranscripts, readTranscript, type TranscriptProvider, type TranscriptRoots} from './transcripts.ts';
 import {discoverModels, readCodexContextWindows} from './models.ts';
-import {bridgeConfig, isManaged} from '../launcher.mjs';
+import {bridgeConfig, isManaged, resolvedNodeExe} from '../launcher.mjs';
 import {repository} from './release-format.mjs';
 import {checkForRelease, versionOf} from './release-update.ts';
 
 const uiHtmlPath = fileURLToPath(new URL('./dashboard-ui.html', import.meta.url));
-const offlineWorkerPath = fileURLToPath(new URL('./dashboard-worker.js', import.meta.url));
 const repoRootDefault = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const launchLifetimeMs = 5 * 60 * 1000;
+const maxLaunchTickets = 8;
 export const dashboardPath = '/local-agent-bridge/';
 
 export interface DashboardOptions {
@@ -53,17 +53,29 @@ function parseCookies(header?: string) {
   if (!header) return cookies;
   for (const part of header.split(';')) {
     const idx = part.indexOf('=');
-    if (idx > 0) cookies[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+    if (idx > 0) {
+      try {
+        cookies[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+      } catch { /* Ignore malformed cookies from unrelated local origins/ports. */ }
+    }
   }
   return cookies;
 }
 
+function renderSecuredHtml(template: string, token: string, nonce: string) {
+  return template.replace('<head>', `<head>\n  <meta name="bridge-token" content="${token}">`)
+    .replace(/<(style|script)>(?=\r?\n)/g, `<$1 nonce="${nonce}">`);
+}
+
 async function readJsonBody(req: http.IncomingMessage, maxBytes = 64 * 1024) {
-  let raw = '';
-  for await (const chunk of req) {
-    raw += chunk;
-    if (raw.length > maxBytes) throw Error('payload_too_large');
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req.iterator({destroyOnReturn: false}) as AsyncIterable<Buffer>) {
+    size += chunk.length;
+    if (size > maxBytes) throw Error('payload_too_large');
+    chunks.push(chunk);
   }
+  const raw = Buffer.concat(chunks, size).toString('utf8');
   if (!raw.trim()) return {};
   return JSON.parse(raw);
 }
@@ -108,18 +120,18 @@ export async function startDashboard(options: DashboardOptions = {}): Promise<Da
     let modelContextWindows = transcriptRoots.modelContextWindows;
     if (provider === 'codex') {
       if (!cachedContextWindows || cachedContextWindows.appServerHome !== appServerHome) {
-        cachedContextWindows = {
+        const windows = readCodexContextWindows({
           appServerHome,
-          windows: readCodexContextWindows({
-            appServerHome,
-            codexHomeDirs: options.home ? [path.join(options.home, '.codex')] : undefined
-          })
-        };
+          codexHomeDirs: options.home ? [path.join(options.home, '.codex')] : undefined
+        });
+        cachedContextWindows = {appServerHome, windows};
+        void windows.catch(() => { if (cachedContextWindows?.windows === windows) cachedContextWindows = undefined; });
       }
       modelContextWindows = {...await cachedContextWindows.windows, ...modelContextWindows};
     }
     return {
       ...transcriptRoots,
+      allowHostTranscriptScan: transcriptRoots.allowHostTranscriptScan ?? (config?.allowHostTranscriptScan === true),
       appServerHome,
       modelContextWindows,
       configDefaults: {
@@ -131,31 +143,41 @@ export async function startDashboard(options: DashboardOptions = {}): Promise<Da
     };
   }
   const token = randomBytes(32).toString('hex');
-  let launch: {ticket: string; expiresAt: number} | undefined;
-  const [uiHtml, offlineWorker] = await Promise.all([fs.readFile(uiHtmlPath, 'utf8'), fs.readFile(offlineWorkerPath, 'utf8')]);
-  const pageNonce = randomBytes(18).toString('base64');
-  const securedHtml = uiHtml.replace(/<(style|script)>/g, `<$1 nonce="${pageNonce}">`);
+  const pageToken = randomBytes(32).toString('hex');
+  const launchTickets = new Map<string, number>();
+  const uiHtml = await fs.readFile(uiHtmlPath, 'utf8');
 
-  let cachedDoctor: Awaited<ReturnType<typeof runDoctor>> | undefined;
+  let cachedDoctor: ReturnType<typeof runDoctor> | undefined;
   let cachedModels: ReturnType<typeof discoverModels> | undefined;
   let releaseCheck: ReturnType<typeof latestRelease> | undefined;
   let appServerSetup: AbortController | undefined;
   let actualPort = options.port ?? 0;
   let configWrites = Promise.resolve();
+  function refreshDoctor(acknowledgeVersionChanges = false) {
+    const pending = runDoctor({repoRoot, state, configPath, home: options.home, acknowledgeVersionChanges});
+    cachedDoctor = pending;
+    void pending.catch(() => { if (cachedDoctor === pending) cachedDoctor = undefined; });
+    return pending;
+  }
+
   function updateConfig<T>(update: () => Promise<T>): Promise<T> {
-    const pending = configWrites.then(update);
+    const pending = configWrites.then(() => withBindingsLock(state, update));
     configWrites = pending.then(() => {}, () => {});
     return pending;
   }
 
   async function currentRelease() {
-    return {current: await versionOf(repoRootDefault), managed: isManaged(repoRootDefault)};
+    const version = await versionOf(repoRoot).catch(error => {
+      if (repoRoot !== repoRootDefault && error.code === 'ENOENT') return versionOf(repoRootDefault);
+      throw error;
+    });
+    return {current: version, managed: isManaged(repoRoot), nodeExe: resolvedNodeExe()};
   }
 
   async function latestRelease() {
-    const {current, managed} = await currentRelease();
+    const {current, managed, nodeExe} = await currentRelease();
     const result = await checkForRelease(current, options.releaseFetch);
-    return {...result, managed, releaseUrl: `https://github.com/${repository}/releases/tag/v${result.latest}`};
+    return {...result, managed, nodeExe, releaseUrl: `https://github.com/${repository}/releases/tag/v${result.latest}`};
   }
 
   const instructionsResponse = (enabled: boolean, saved: Awaited<ReturnType<typeof readSharedInstructions>>) => ({
@@ -174,75 +196,66 @@ export async function startDashboard(options: DashboardOptions = {}): Promise<Da
   const server = http.createServer(async (req, res) => {
     try {
       const host = req.headers.host ?? '';
-      if (!/^127\.0\.0\.1:\d+$/.test(host) && !/^localhost:\d+$/.test(host)) {
+      if (host !== `127.0.0.1:${actualPort}` && host !== `localhost:${actualPort}`) {
         json(res, 403, {error: 'invalid_host'});
         return;
       }
       const parsedUrl = new URL(req.url ?? '/', `http://${host}`);
       const pathname = parsedUrl.pathname;
-      const expectedOrigin = `http://127.0.0.1:${actualPort}`;
+      const isApi = pathname.startsWith('/api/');
+      const headerToken = req.headers['x-bridge-token'];
+      const hasValidToken = typeof headerToken === 'string' && safeEqual(headerToken, token);
+      if (parsedUrl.searchParams.has('token') || (isApi && !hasValidToken)) {
+        json(res, 401, {error: 'unauthorized'});
+        return;
+      }
+
       const originHeader = req.headers.origin;
-      if (originHeader && originHeader !== expectedOrigin && originHeader !== `http://localhost:${actualPort}`) {
+      const requiresOrigin = isApi && (req.method === 'POST' || req.method === 'PUT');
+      if ((originHeader !== undefined || requiresOrigin) &&
+          originHeader !== `http://127.0.0.1:${actualPort}` && originHeader !== `http://localhost:${actualPort}`) {
         json(res, 403, {error: 'forbidden_origin'});
         return;
       }
 
-      const queryToken = parsedUrl.searchParams.get('token');
-      const headerToken = typeof req.headers['x-bridge-token'] === 'string' ? req.headers['x-bridge-token'] : '';
-      const cookieToken = parseCookies(req.headers.cookie).lab_token ?? '';
-      const hasValidToken = [queryToken ?? '', headerToken, cookieToken].some(t => t && safeEqual(t, token));
-
       if ((pathname === '/' || pathname === dashboardPath) && (req.method === 'GET' || req.method === 'HEAD')) {
-        const ticket = parsedUrl.searchParams.get('launch');
-        const validLaunch = ticket && launch && Date.now() < launch.expiresAt && safeEqual(ticket, launch.ticket);
-        if (req.method === 'GET' && (validLaunch || (queryToken && safeEqual(queryToken, token)))) {
-          if (validLaunch) launch = undefined;
+        const cookieName = `lab_page_${actualPort}`;
+        const ticket = req.method === 'GET' ? parsedUrl.searchParams.get('launch') : null;
+        if (ticket !== null) {
+          const expiresAt = launchTickets.get(ticket);
+          launchTickets.delete(ticket);
+          if (expiresAt === undefined || Date.now() >= expiresAt) {
+            json(res, 401, {error: 'unauthorized'});
+            return;
+          }
           res.writeHead(302, {
             Location: dashboardPath,
-            'Set-Cookie': `lab_token=${token}; HttpOnly; SameSite=Strict; Path=/`,
+            'Set-Cookie': `${cookieName}=${pageToken}; HttpOnly; SameSite=Strict; Path=${dashboardPath}`,
             'Cache-Control': 'no-store',
             'Referrer-Policy': 'no-referrer'
           });
           res.end();
           return;
         }
-        if (!hasValidToken) {
-          res.writeHead(401, {'Content-Type': 'text/plain; charset=utf-8'});
-          res.end('Unauthorized: open the tokenized URL printed by Local Agent Bridge.');
+        const cookieToken = parseCookies(req.headers.cookie)[cookieName] ?? '';
+        if (pathname !== dashboardPath || (!hasValidToken && !safeEqual(cookieToken, pageToken))) {
+          json(res, 401, {error: 'unauthorized'});
           return;
         }
+        const nonce = randomBytes(18).toString('base64');
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store',
           'X-Content-Type-Options': 'nosniff',
           'X-Local-Agent-Bridge': 'dashboard',
-          'Content-Security-Policy': `default-src 'none'; style-src 'nonce-${pageNonce}'; script-src 'nonce-${pageNonce}'; worker-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'`
+          'Content-Security-Policy': `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'`
         });
-        res.end(req.method === 'GET' ? securedHtml : undefined);
+        res.end(req.method === 'GET' ? renderSecuredHtml(uiHtml, token, nonce) : undefined);
         return;
       }
 
-      if (pathname === `${dashboardPath}offline-worker.js` && req.method === 'GET') {
-        if (!hasValidToken) {
-          json(res, 401, {error: 'unauthorized'});
-          return;
-        }
-        res.writeHead(200, {
-          'Content-Type': 'text/javascript; charset=utf-8',
-          'Cache-Control': 'no-store',
-          'X-Content-Type-Options': 'nosniff',
-          'Content-Security-Policy': "default-src 'none'; connect-src 'self'"
-        });
-        res.end(offlineWorker);
-        return;
-      }
-
-      if (!pathname.startsWith('/api/')) {
+      if (!isApi) {
         json(res, 404, {error: 'not_found'});
-        return;
-      }
-      if (!hasValidToken) {
-        json(res, 401, {error: 'unauthorized'});
         return;
       }
 
@@ -251,10 +264,6 @@ export async function startDashboard(options: DashboardOptions = {}): Promise<Da
         return;
       }
       if (pathname === '/api/version/check' && req.method === 'POST') {
-        if (!originHeader) {
-          json(res, 403, {error: 'forbidden_origin'});
-          return;
-        }
         const pending = releaseCheck ??= latestRelease();
         try {
           json(res, 200, await pending);
@@ -266,13 +275,22 @@ export async function startDashboard(options: DashboardOptions = {}): Promise<Da
         return;
       }
       if (pathname === '/api/doctor' && req.method === 'GET') {
-        cachedDoctor ??= await runDoctor({repoRoot, state, configPath, home: options.home});
-        json(res, 200, cachedDoctor);
+        const pending = cachedDoctor ?? refreshDoctor();
+        let report = await pending;
+        if ([report.codex, report.agy].some(({compat}) => versionChangeExpired(compat?.versionChanged))) {
+          report = await (cachedDoctor && cachedDoctor !== pending ? cachedDoctor : refreshDoctor());
+        }
+        json(res, 200, report);
         return;
       }
       if (pathname === '/api/doctor/refresh' && req.method === 'POST') {
-        cachedDoctor = await runDoctor({repoRoot, state, configPath, home: options.home});
-        json(res, 200, cachedDoctor);
+        json(res, 200, await refreshDoctor(true));
+        return;
+      }
+      if (pathname === '/api/doctor/ack-version-change' && req.method === 'POST') {
+        await dismissVersionChanges(state);
+        cachedDoctor = undefined;
+        json(res, 200, {ok: true});
         return;
       }
       if (pathname === '/api/config' && req.method === 'GET') {
@@ -284,7 +302,8 @@ export async function startDashboard(options: DashboardOptions = {}): Promise<Da
         if (refresh) cachedContextWindows = undefined;
         if (!cachedModels || refresh) {
           const discover = options.discoverModels ?? discoverModels;
-          const pending = loadConfig(configPath).catch(() => ({})).then(config => discover({config}));
+          const codexHomeDirs = options.home ? [path.join(options.home, '.codex')] : undefined;
+          const pending = loadConfig(configPath).catch(() => ({})).then(config => discover({config, ...(codexHomeDirs ? {codexHomeDirs} : {})}));
           cachedModels = pending;
           void pending.catch(() => { if (cachedModels === pending) cachedModels = undefined; });
         }
@@ -292,10 +311,6 @@ export async function startDashboard(options: DashboardOptions = {}): Promise<Da
         return;
       }
       if (pathname === '/api/config/app-server' && req.method === 'POST') {
-        if (!originHeader) {
-          json(res, 403, {error: 'forbidden_origin'});
-          return;
-        }
         const body = await readJsonBody(req,1024).catch(() => null);
         if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length) {
           json(res, 400, {error: 'invalid_config'});
@@ -323,7 +338,8 @@ export async function startDashboard(options: DashboardOptions = {}): Promise<Da
           if (!res.destroyed) json(res, 200, {appServerHome: saved.appServerHome, adapter: saved.adapter});
         } catch (error) {
           const known = ['invalid_config','invalid_app_server_home','official_exe_required','app_server_isolation_unavailable',
-            'app_server_home_changed','chatgpt_login_required','timed_out','cancelled'].includes(error.message);
+            'app_server_home_changed','chatgpt_login_required','windows_sandbox_setup_failed',
+            'windows_sandbox_readiness_unavailable','timed_out','cancelled'].includes(error.message);
           if (!res.destroyed) json(res, known ? 400 : 500, {error: known ? error.message : 'app_server_setup_failed'});
         } finally {
           res.off('close',abort);
@@ -339,7 +355,13 @@ export async function startDashboard(options: DashboardOptions = {}): Promise<Da
         if (!body || typeof body !== 'object' || Array.isArray(body)) throw Error('invalid_config');
         const saved = await updateConfig(async () => {
           const current = await loadConfig(configPath);
-          return saveConfig({sharedInstructionsEnabled: current.sharedInstructionsEnabled, ...body}, configPath);
+          for (const key of ['codex', 'agy'] as const) {
+            if (!Object.hasOwn(body, key)) continue;
+            if (typeof body[key] !== 'string') throw Error('invalid_config');
+            if (body[key].trim() !== (current[key] ?? '').trim()) throw Error('executable_path_readonly');
+          }
+          return saveConfig({sharedInstructionsEnabled: current.sharedInstructionsEnabled, ...body,
+            codex: current.codex, agy: current.agy}, configPath);
         });
         cachedDoctor = undefined;
         cachedModels = undefined;
@@ -378,7 +400,11 @@ export async function startDashboard(options: DashboardOptions = {}): Promise<Da
         return;
       }
       if (pathname === '/api/bindings/reset' && req.method === 'POST') {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req).catch(error => {
+          if (error instanceof SyntaxError) throw Error('invalid_arguments');
+          throw error;
+        });
+        if (!body || typeof body !== 'object' || Array.isArray(body)) throw Error('invalid_arguments');
         const provider = body.provider === 'agy' ? 'agy' : 'codex';
         const result = await session({
           action: 'reset',
@@ -390,7 +416,11 @@ export async function startDashboard(options: DashboardOptions = {}): Promise<Da
         return;
       }
       if (pathname === '/api/bindings/overrides' && req.method === 'POST') {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req).catch(error => {
+          if (error instanceof SyntaxError) throw Error('invalid_arguments');
+          throw error;
+        });
+        if (!body || typeof body !== 'object' || Array.isArray(body)) throw Error('invalid_arguments');
         const provider = body.provider === 'agy' ? 'agy' : 'codex';
         const result = await session({
           action: 'set_overrides',
@@ -415,14 +445,23 @@ export async function startDashboard(options: DashboardOptions = {}): Promise<Da
         const providerParam = parsedUrl.searchParams.get('provider');
         const provider = providerParam === 'codex' || providerParam === 'agy' ? providerParam : 'all';
         const query = parsedUrl.searchParams.get('q') ?? '';
-        const items = await listTranscripts({provider, query, roots: await currentTranscriptRoots()});
-        json(res, 200, {items});
+        const roots = await currentTranscriptRoots();
+        const [items, activeRuns] = await Promise.all([
+          listTranscripts({provider, query, roots}),
+          readActiveRuns(roots.state ?? state)
+        ]);
+        const runningCount = provider === 'all'
+          ? activeRuns.length
+          : activeRuns.filter(run => run.provider === provider).length;
+        json(res, 200, {items, runningCount});
         return;
       }
       const txMatch = pathname.match(/^\/api\/transcripts\/(codex|agy)\/([^/]+)$/);
       if (txMatch && req.method === 'GET') {
         const provider = txMatch[1] as TranscriptProvider;
-        const sessionId = decodeURIComponent(txMatch[2]);
+        let sessionId: string;
+        try { sessionId = decodeURIComponent(txMatch[2]); }
+        catch { throw Error('invalid_session'); }
         const includeSystem = parsedUrl.searchParams.get('includeSystem') === '1';
         const includeTools = parsedUrl.searchParams.get('includeTools') !== '0';
         const detail = await readTranscript(provider, sessionId, {includeSystem, includeTools, roots: await currentTranscriptRoots(provider)});
@@ -435,7 +474,9 @@ export async function startDashboard(options: DashboardOptions = {}): Promise<Da
       }
       json(res, 404, {error: 'not_found'});
     } catch (error) {
-      const code = ['invalid_config', 'invalid_session', 'invalid_instructions', 'invalid_shared_instructions'].includes(error.message) ? 400 : 500;
+      const code = error.message === 'payload_too_large' ? 413 :
+        ['invalid_config', 'invalid_arguments', 'invalid_session', 'invalid_instructions', 'invalid_shared_instructions',
+          'executable_path_readonly'].includes(error.message) ? 400 : 500;
       json(res, code, {error: /^[a-z_]+$/.test(error.message ?? '') ? error.message : 'server_error'});
     }
   });
@@ -450,18 +491,33 @@ export async function startDashboard(options: DashboardOptions = {}): Promise<Da
   });
 
   const origin = `http://127.0.0.1:${actualPort}`;
+  function issueLaunchUrl() {
+    const now = Date.now();
+    for (const [ticket, expiresAt] of launchTickets) {
+      if (expiresAt <= now) launchTickets.delete(ticket);
+    }
+    if (launchTickets.size >= maxLaunchTickets) {
+      const oldest = launchTickets.keys().next();
+      if (!oldest.done) launchTickets.delete(oldest.value);
+    }
+    const ticket = randomBytes(32).toString('hex');
+    launchTickets.set(ticket, now + launchLifetimeMs);
+    return `${origin}${dashboardPath}?launch=${ticket}`;
+  }
+
   return {
     origin,
     port: actualPort,
     token,
-    url: `${origin}${dashboardPath}?token=${token}`,
-    issueLaunchUrl: () => {
-      launch = {ticket: randomBytes(32).toString('hex'), expiresAt: Date.now() + launchLifetimeMs};
-      return `${origin}${dashboardPath}?launch=${launch.ticket}`;
-    },
+    url: issueLaunchUrl(),
+    issueLaunchUrl,
     close: () => {
       appServerSetup?.abort();
-      return new Promise<void>(resolve => server.close(() => resolve()));
+      return new Promise<void>(resolve => {
+        server.close(() => resolve());
+        server.closeIdleConnections?.();
+        server.closeAllConnections?.();
+      });
     }
   };
 }

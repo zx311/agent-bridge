@@ -10,23 +10,23 @@ if (!Number.isInteger(port) || port < 0 || port > 65535) {
   process.exit(1);
 }
 
-const handle = await startDashboard({port});
+const {url: launchUrl, close} = await startDashboard({port});
 console.log('Local Agent Bridge Dashboard listening on:');
-console.log(handle.url);
+console.log(launchUrl);
 console.log('Press Ctrl+C to stop.');
 
 if (!noOpen) {
   if (process.platform === 'win32') {
-    spawn('rundll32.exe', ['url.dll,FileProtocolHandler', handle.url], {detached: true, stdio: 'ignore', windowsHide: true}).unref();
+    spawn('rundll32.exe', ['url.dll,FileProtocolHandler', launchUrl], {detached: true, stdio: 'ignore', windowsHide: true}).unref();
   } else if (process.platform === 'darwin') {
-    spawn('open', [handle.url], {detached: true, stdio: 'ignore'}).unref();
+    spawn('open', [launchUrl], {detached: true, stdio: 'ignore'}).unref();
   } else {
-    spawn('xdg-open', [handle.url], {detached: true, stdio: 'ignore'}).unref();
+    spawn('xdg-open', [launchUrl], {detached: true, stdio: 'ignore'}).unref();
   }
 }
 
 const shutdown = async () => {
-  await handle.close();
+  await close();
   process.exit(0);
 };
 process.once('SIGINT', () => { void shutdown(); });

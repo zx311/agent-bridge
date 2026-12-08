@@ -5,8 +5,8 @@ import {fileURLToPath} from 'node:url';
 import * as fs from 'node:fs/promises';
 import {childEnv, run} from './runner.ts';
 import {findAgy, findCodex, loadConfig, type Config} from './config.ts';
-import {stateDir} from './state.ts';
-import {bridgeConfig, bridgeEntry} from '../launcher.mjs';
+import {clearGlobalStaleLock, stateDir} from './state.ts';
+import {bridgeConfig, bridgeEntry, resolvedNodeExe} from '../launcher.mjs';
 
 export const CODEX_REQUIRED_FLAGS = [
   '--sandbox', '--ignore-user-config', '--ignore-rules', '--json', '--output-schema', '--ephemeral'
@@ -55,8 +55,8 @@ export interface DoctorReport {
   codex: {found: boolean; compat?: DepCompat; reason?: string};
   agy: {found: boolean; compat?: DepCompat; reason?: string};
   git: {found: boolean; optional: true; exe?: string; version?: string; note: string};
-  plugin: {status: 'installed' | 'outdated' | 'absent'; dir: string};
-  codexMcp: {registered: boolean; status: string; command?: string};
+  plugin: {status: 'installed' | 'outdated' | 'absent'; dir: string; command?: string; reason?: string};
+  codexMcp: {registered: boolean; status: string; command?: string; reason?: string};
   lock: LockReport;
   compat: CompatStore;
 }
@@ -91,20 +91,20 @@ export async function writeCompat(state: string, store: CompatStore) {
   }
 }
 
-async function updateCompatRecord(state: string, patch: Partial<CompatStore>) {
-  try {
-    const current = await readCompat(state);
-    const next: CompatStore = {
-      ...current,
-      ...patch,
-      nodeVersion: process.versions.node,
-      updatedAt: new Date().toISOString()
-    };
-    await writeCompat(state, next);
-    return next;
-  } catch {
-    return {nodeVersion: process.versions.node, updatedAt: new Date().toISOString(), ...patch};
-  }
+const compatWrites = new Map<string, Promise<unknown>>();
+function updateCompatRecord(state: string, update: (current: CompatStore) => Partial<CompatStore>) {
+  const key = path.resolve(state);
+  const prev = compatWrites.get(key) ?? Promise.resolve();
+  const next = prev.then(async () => {
+    const current = await readCompat(key);
+    const patch = update(current);
+    if (!Object.keys(patch).length) return;
+    await writeCompat(key, {...current, ...patch, nodeVersion: process.versions.node, updatedAt: new Date().toISOString()});
+  });
+  const settled = next.then(() => {}, () => {});
+  compatWrites.set(key, settled);
+  void settled.finally(() => { if (compatWrites.get(key) === settled) compatWrites.delete(key); });
+  return next;
 }
 
 const agyMemCache = new Map<string, {mtime: number; until: number; record: DepCompat}>();
@@ -115,6 +115,41 @@ export function clearCompatCache() {
   codexMemCache.clear();
 }
 
+export function versionChangeExpired(change?: VersionChange) {
+  return !!change && !(Date.parse(change.detectedAt) + 24 * 60 * 60 * 1000 > Date.now());
+}
+
+export async function dismissVersionChanges(state: string) {
+  await updateCompatRecord(state, current => {
+    const patch: Partial<CompatStore> = {};
+    for (const key of ['codex', 'agy'] as const) {
+      const record = current[key];
+      if (record && Object.hasOwn(record, 'versionChanged')) {
+        const cleared = {...record};
+        delete cleared.versionChanged;
+        patch[key] = cleared;
+      }
+    }
+    return patch;
+  });
+  clearCompatCache();
+}
+
+async function saveDependencyCompat(state: string, key: 'codex' | 'agy', record: DepCompat, version: string,
+    acknowledgeVersionChanges: boolean) {
+  await updateCompatRecord(state, current => {
+    const previous = current[key];
+    if (!acknowledgeVersionChanges && previous?.version && version) {
+      if (previous.version !== version) {
+        record.versionChanged = {from: previous.version, to: version, detectedAt: new Date().toISOString()};
+      } else if (previous.versionChanged && !versionChangeExpired(previous.versionChanged)) {
+        record.versionChanged = previous.versionChanged;
+      }
+    }
+    return {[key]: record};
+  }).catch(() => { /* A probe can still report compatibility when its cache cannot be written. */ });
+}
+
 export async function verifyCodexCompat(
   exe: string,
   cwd: string,
@@ -122,20 +157,21 @@ export async function verifyCodexCompat(
   state = stateDir(),
   signal?: AbortSignal,
   invoke = run,
-  force = false
+  force = false,
+  acknowledgeVersionChanges = false
 ): Promise<DepCompat> {
   const info = await fs.stat(exe).catch(error => {
     if (invoke !== run && error.code === 'ENOENT') return undefined;
     throw error;
   });
   const mtimeMs = info?.mtimeMs ?? 0;
-  if (!force && info) {
-    const cached = codexMemCache.get(exe);
-    if (cached?.mtime === mtimeMs && cached.until > Date.now() && cached.record.status === 'verified') {
+  const cacheKey = JSON.stringify([path.resolve(state), exe]);
+  if (!force && !acknowledgeVersionChanges && info) {
+    const cached = codexMemCache.get(cacheKey);
+    if (cached?.mtime === mtimeMs && cached.until > Date.now() && !versionChangeExpired(cached.record.versionChanged)) {
       return cached.record;
     }
   }
-  const previous = (await readCompat(state)).codex;
   const probe = async (args: string[]) => {
     const res = await invoke(exe, args, '', cwd, childEnv('antigravity>codex'), Math.min(15000, deadline - Date.now()), signal);
     if (res.reason) throw Error(res.reason);
@@ -155,10 +191,6 @@ export async function verifyCodexCompat(
   const appServerIgnoreRules = appHelp.exitCode === 0 && appText.includes('--ignore-rules');
 
   const reason = !chatgptLogin ? 'chatgpt_login_required' : !execFlags ? 'unsupported_cli' : undefined;
-  const versionChanged = previous?.version && version && previous.version !== version
-    ? {from: previous.version, to: version, detectedAt: new Date().toISOString()}
-    : previous?.versionChanged && previous.version === version ? previous.versionChanged : undefined;
-
   const record: DepCompat = {
     exe,
     mtimeMs,
@@ -172,12 +204,12 @@ export async function verifyCodexCompat(
       appServerStdio,
       appServerIgnoreConfig,
       appServerIgnoreRules
-    },
-    ...(versionChanged ? {versionChanged} : {})
+    }
   };
-  await updateCompatRecord(state, {codex: record});
+  await saveDependencyCompat(state, 'codex', record, version, acknowledgeVersionChanges);
+  codexMemCache.delete(cacheKey);
   if (info && record.status === 'verified') {
-    codexMemCache.set(exe, {mtime: mtimeMs, until: Date.now() + 60000, record});
+    codexMemCache.set(cacheKey, {mtime: mtimeMs, until: Date.now() + 60000, record});
   }
   return record;
 }
@@ -189,20 +221,21 @@ export async function verifyAgyCompat(
   state = stateDir(),
   signal?: AbortSignal,
   invoke = run,
-  force = false
+  force = false,
+  acknowledgeVersionChanges = false
 ): Promise<DepCompat> {
   const info = await fs.stat(exe).catch(error => {
     if (invoke !== run && error.code === 'ENOENT') return undefined;
     throw error;
   });
   const mtimeMs = info?.mtimeMs ?? 0;
-  if (!force && info) {
-    const cached = agyMemCache.get(exe);
-    if (cached?.mtime === mtimeMs && cached.until > Date.now() && cached.record.status === 'verified') {
+  const cacheKey = JSON.stringify([path.resolve(state), exe]);
+  if (!force && !acknowledgeVersionChanges && info) {
+    const cached = agyMemCache.get(cacheKey);
+    if (cached?.mtime === mtimeMs && cached.until > Date.now() && !versionChangeExpired(cached.record.versionChanged)) {
       return cached.record;
     }
   }
-  const previous = (await readCompat(state)).agy;
   const probe = async (args: string[]) => {
     const res = await invoke(exe, args, '', cwd, childEnv('codex>antigravity'), Math.min(10000, deadline - Date.now()), signal);
     if (res.reason) throw Error(res.reason);
@@ -211,18 +244,16 @@ export async function verifyAgyCompat(
   const verOut = await probe(['--version']);
   const version = verOut.exitCode === 0 ? parseVersion(verOut.stdout + '\n' + verOut.stderr) : '';
   let helpOk = false;
+  let disableSlashCommands = false;
   let missingFlags: string[] = [...AGY_REQUIRED_FLAGS];
   if (version) {
     const help = await probe(['--help']);
     const text = help.stdout + '\n' + help.stderr;
     missingFlags = AGY_REQUIRED_FLAGS.filter(flag => !text.includes(flag));
     helpOk = help.exitCode === 0 && missingFlags.length === 0;
+    disableSlashCommands = help.exitCode === 0 && text.includes('--disable-slash-commands');
   }
   const reason = !version || !helpOk ? 'agy_policy_unconfirmed' : undefined;
-  const versionChanged = previous?.version && version && previous.version !== version
-    ? {from: previous.version, to: version, detectedAt: new Date().toISOString()}
-    : previous?.versionChanged && previous.version === version ? previous.versionChanged : undefined;
-
   const record: DepCompat = {
     exe,
     mtimeMs,
@@ -235,13 +266,14 @@ export async function verifyAgyCompat(
       requiredFlags: helpOk,
       streamJson: !missingFlags.includes('--input-format') && !missingFlags.includes('--output-format'),
       sandboxAndSettings: !missingFlags.includes('--sandbox') && !missingFlags.includes('--settings'),
-      jsonSchema: !missingFlags.includes('--json-schema')
-    },
-    ...(versionChanged ? {versionChanged} : {})
+      jsonSchema: !missingFlags.includes('--json-schema'),
+      disableSlashCommands
+    }
   };
-  await updateCompatRecord(state, {agy: record});
+  await saveDependencyCompat(state, 'agy', record, version, acknowledgeVersionChanges);
+  agyMemCache.delete(cacheKey);
   if (info && record.status === 'verified') {
-    agyMemCache.set(exe, {mtime: mtimeMs, until: Date.now() + 60000, record});
+    agyMemCache.set(cacheKey, {mtime: mtimeMs, until: Date.now() + 60000, record});
   }
   return record;
 }
@@ -267,10 +299,7 @@ export async function inspectLock(state = stateDir()): Promise<LockReport> {
 }
 
 export async function clearStaleLock(state = stateDir()): Promise<{cleared: boolean; status: LockReport['status']}> {
-  const report = await inspectLock(state);
-  if (report.status !== 'stale') return {cleared: false, status: report.status};
-  await fs.rm(path.join(state, 'active.lock'), {force: true});
-  return {cleared: true, status: 'free'};
+  return clearGlobalStaleLock(state);
 }
 
 export async function findGit(invoke = run) {
@@ -285,7 +314,38 @@ export async function findGit(invoke = run) {
   return {found: false, optional: true as const, note};
 }
 
-export async function inspectPluginStatus(repoRoot: string, home = os.homedir()): Promise<{status: 'installed' | 'outdated' | 'absent'; dir: string}> {
+export async function inspectRegisteredNode(
+  command: unknown,
+  invoke = run
+): Promise<{ok: boolean; command?: string; resolved?: string; reason?: string}> {
+  if (typeof command !== 'string' || !command.trim()) return {ok: false, reason: 'missing_node_command'};
+  if (!path.isAbsolute(command)) return {ok: false, command, reason: 'unstable_node_path'};
+  let real: string;
+  try {
+    real = await fs.realpath(command);
+    if (!(await fs.stat(real)).isFile()) return {ok: false, command, reason: 'node_missing'};
+  } catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return {ok: false, command, reason: 'node_missing'};
+    return {ok: false, command, reason: 'node_unreadable'};
+  }
+  if (path.relative(command, real) !== '') {
+    return {ok: false, command, resolved: real, reason: 'node_symlink'};
+  }
+  const currentReal = resolvedNodeExe();
+  if (path.relative(real, currentReal) === '') {
+    return meetsMinNode() ? {ok: true, command, resolved: real} : {ok: false, command, resolved: real, reason: 'node_too_old'};
+  }
+  const probe = await invoke(real, ['--version'], '', os.tmpdir(), childEnv('doctor'), 5000).catch(() => undefined);
+  const version = probe && !probe.reason && probe.exitCode === 0 ? parseVersion(probe.stdout + '\n' + probe.stderr) : '';
+  if (!version || !meetsMinNode(version)) return {ok: false, command, resolved: real, reason: 'node_too_old'};
+  return {ok: true, command, resolved: real};
+}
+
+export async function inspectPluginStatus(
+  repoRoot: string,
+  home = os.homedir(),
+  invoke = run
+): Promise<{status: 'installed' | 'outdated' | 'absent'; dir: string; command?: string; reason?: string}> {
   const dir = path.join(home, '.gemini', 'config', 'plugins', 'local-codex-bridge');
   const manifest = await fs.readFile(path.join(dir, 'plugin.json'), 'utf8').catch(() => null);
   const mcpRaw = await fs.readFile(path.join(dir, 'mcp_config.json'), 'utf8').catch(() => null);
@@ -295,11 +355,20 @@ export async function inspectPluginStatus(repoRoot: string, home = os.homedir())
   if (!manifest || !mcpRaw || !agent || legacyAgent !== null) return {status: 'outdated', dir};
   try {
     const parsed = JSON.parse(mcpRaw);
-    const args: string[] = parsed?.mcpServers?.codex?.args ?? [];
+    const server = parsed?.mcpServers?.codex;
+    const command = typeof server?.command === 'string' ? server.command : undefined;
+    const args: string[] = Array.isArray(server?.args) ? server.args : [];
     const expectedEntry = bridgeEntry(repoRoot);
     const sourceAgent = await fs.readFile(path.join(repoRoot, '.agents', 'agents', 'sub-codex.md'), 'utf8');
-    const entryMatch = args.some(arg => !path.relative(arg, expectedEntry));
-    return entryMatch && agent === sourceAgent ? {status: 'installed', dir} : {status: 'outdated', dir};
+    const entryMatch = args.some(arg => typeof arg === 'string' && path.isAbsolute(arg) && !path.relative(arg, expectedEntry));
+    if (!entryMatch || agent !== sourceAgent) {
+      return {status: 'outdated', dir, ...(command ? {command} : {})};
+    }
+    const nodeCheck = await inspectRegisteredNode(command, invoke);
+    if (!nodeCheck.ok) {
+      return {status: 'outdated', dir, ...(command ? {command} : {}), ...(nodeCheck.reason ? {reason: nodeCheck.reason} : {})};
+    }
+    return {status: 'installed', dir, ...(command ? {command} : {})};
   } catch {
     return {status: 'outdated', dir};
   }
@@ -311,13 +380,12 @@ export async function runDoctor(options: {
   configPath?: URL;
   home?: string;
   invoke?: typeof run;
+  acknowledgeVersionChanges?: boolean;
 } = {}): Promise<DoctorReport> {
   const repoRoot = options.repoRoot ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const state = options.state ?? stateDir();
   const invoke = options.invoke ?? run;
   const configUrl = options.configPath ?? bridgeConfig(repoRoot);
-  const deadline = Date.now() + 20000;
-
   let config: Config = {};
   let configOk = true;
   let configReason: string | undefined;
@@ -328,28 +396,31 @@ export async function runDoctor(options: {
     configReason = error.message;
   }
 
-  let codex: DoctorReport['codex'];
-  let codexExe: string | undefined;
-  try {
-    codexExe = await findCodex(config);
-    const compat = await verifyCodexCompat(codexExe, os.tmpdir(), deadline, state, undefined, invoke, true);
-    codex = {found: true, compat, ...(compat.reason ? {reason: compat.reason} : {})};
-  } catch (error) {
-    codex = {found: false, reason: error.message};
-  }
-
-  let agy: DoctorReport['agy'];
-  try {
-    const agyExe = await findAgy(config);
-    const compat = await verifyAgyCompat(agyExe, path.dirname(agyExe), deadline, state, undefined, invoke, true);
-    agy = {found: true, compat, ...(compat.reason ? {reason: compat.reason} : {})};
-  } catch (error) {
-    agy = {found: false, reason: error.message};
-  }
-
-  const git = await findGit(invoke);
+  const [codexResult, agy, git] = await Promise.all([
+    (async (): Promise<{report: DoctorReport['codex']; exe?: string}> => {
+      try {
+        const exe = await findCodex(config);
+        const compat = await verifyCodexCompat(exe, os.tmpdir(), Date.now() + 20000, state, undefined, invoke, true, options.acknowledgeVersionChanges);
+        return {report: {found: true, compat, ...(compat.reason ? {reason: compat.reason} : {})}, exe};
+      } catch (error) {
+        return {report: {found: false, reason: error.message}};
+      }
+    })(),
+    (async (): Promise<DoctorReport['agy']> => {
+      try {
+        const agyExe = await findAgy(config);
+        const compat = await verifyAgyCompat(agyExe, path.dirname(agyExe), Date.now() + 15000, state, undefined, invoke, true, options.acknowledgeVersionChanges);
+        return {found: true, compat, ...(compat.reason ? {reason: compat.reason} : {})};
+      } catch (error) {
+        return {found: false, reason: error.message};
+      }
+    })(),
+    findGit(invoke)
+  ]);
+  const codex = codexResult.report;
+  const codexExe = codexResult.exe;
   if (git.found && git.exe) {
-    await updateCompatRecord(state, {git: {exe: git.exe, version: git.version || 'unknown', checkedAt: new Date().toISOString()}});
+    await updateCompatRecord(state, () => ({git: {exe: git.exe, version: git.version || 'unknown', checkedAt: new Date().toISOString()}})).catch(() => {});
   }
 
   let codexMcp: DoctorReport['codexMcp'] = {registered: false, status: 'codex_unavailable'};
@@ -358,14 +429,18 @@ export async function runDoctor(options: {
     if (res && res.exitCode === 0) {
       try {
         const reg = JSON.parse(res.stdout);
-        const args: string[] = reg?.transport?.args ?? [];
+        const args: string[] = Array.isArray(reg?.transport?.args) ? reg.transport.args : [];
+        const command = typeof reg?.transport?.command === 'string' ? reg.transport.command : undefined;
         const expectedEntry = bridgeEntry(repoRoot);
-        const ok = args.includes('--client=codex') &&
-          args.some(arg => typeof arg === 'string' && !path.relative(arg, expectedEntry));
+        const entryOk = args.includes('--client=codex') &&
+          args.some(arg => typeof arg === 'string' && path.isAbsolute(arg) && !path.relative(arg, expectedEntry));
+        const nodeCheck = entryOk ? await inspectRegisteredNode(command, invoke) : undefined;
+        const ok = entryOk && !!nodeCheck?.ok;
         codexMcp = {
           registered: true,
           status: ok ? 'configured' : 'outdated',
-          command: reg?.transport?.command
+          ...(command ? {command} : {}),
+          ...(nodeCheck && !nodeCheck.ok && nodeCheck.reason ? {reason: nodeCheck.reason} : {})
         };
       } catch {
         codexMcp = {registered: true, status: 'unreadable'};
@@ -375,13 +450,14 @@ export async function runDoctor(options: {
     }
   }
 
-  const plugin = await inspectPluginStatus(repoRoot, options.home);
+  const plugin = await inspectPluginStatus(repoRoot, options.home, invoke);
   const lock = await inspectLock(state);
+  if (options.acknowledgeVersionChanges) await dismissVersionChanges(state);
   const compat = await readCompat(state);
 
   return {
     checkedAt: new Date().toISOString(),
-    node: {exe: process.execPath, version: process.versions.node, ok: meetsMinNode(), required: '>=22.14.0'},
+    node: {exe: resolvedNodeExe(), version: process.versions.node, ok: meetsMinNode(), required: '>=22.14.0'},
     config: {ok: configOk, path: configUrl.protocol === 'file:' ? fileURLToPath(configUrl) : String(configUrl), adapter: config.adapter ?? 'auto', ...(configReason ? {reason: configReason} : {})},
     codex,
     agy,

@@ -5,9 +5,9 @@ import {isWindowsSandboxSetupError, windowsSandboxSetupFailed} from './windows-s
 import type {CodexAdapter, ExecRequest} from './types.ts';
 export function invocation(r: ExecRequest, workspace: string, prompt: string) {
   const write = ['implement','verify'].includes(r.mode);
-  const args = ['-a','never','exec','--sandbox',write?'workspace-write':'read-only','-C',workspace,'--ignore-user-config','--ignore-rules','--skip-git-repo-check','--json',
+  const args = ['exec','--sandbox',write?'workspace-write':'read-only','-C',workspace,'--ignore-user-config','--ignore-rules','--skip-git-repo-check','--json',
     ...codexContextArgs,
-    '-c','model_provider="openai"','-c','sandbox_workspace_write.network_access=false','-c','sandbox_workspace_write.exclude_tmpdir_env_var=true','-c','sandbox_workspace_write.exclude_slash_tmp=true',
+    '-c','approval_policy="never"','-c','model_provider="openai"','-c','sandbox_workspace_write.network_access=false','-c','sandbox_workspace_write.exclude_tmpdir_env_var=true','-c','sandbox_workspace_write.exclude_slash_tmp=true',
     '-c','shell_environment_policy.set.AGENT_BRIDGE_CHAIN="antigravity>codex"'];
   if (r.ephemeral) args.push('--ephemeral');
   if (r.model) args.push('--model',r.model);
@@ -18,17 +18,31 @@ export function invocation(r: ExecRequest, workspace: string, prompt: string) {
   return {args:[...args,'-'],input:prompt};
 }
 
-export function createExecAdapter(exe: string, invoke = run): CodexAdapter {
+export function createExecAdapter(exe: string, invoke = run, authMode: 'chatgpt' | 'any' = 'chatgpt'): CodexAdapter {
   return {
     name: 'exec',
-    prepare: (cwd, deadline, signal) => preflight(exe, cwd, deadline, signal, invoke),
-    async execute(request, workspace, prompt, deadline, signal, onDispatch) {
+    prepare: (cwd, deadline, signal) => preflight(exe, cwd, deadline, signal, invoke, authMode),
+    async execute(request, workspace, prompt, deadline, signal, onDispatch, onSession) {
       const call = invocation(request, workspace, prompt);
       const guardWindowsSetup = process.platform === 'win32' && ['implement','verify'].includes(request.mode);
       if (signal?.aborted || Date.now() >= deadline) throw Error(signal?.aborted ? 'cancelled' : 'timed_out');
+      if (request.sessionId) onSession?.(request.sessionId);
       onDispatch?.();
+      let reportedSession = !!request.sessionId;
+      const onLine = (line: string, stream: 'stdout' | 'stderr') => {
+        if (!reportedSession && stream === 'stdout' && line.includes('thread.started')) {
+          try {
+            const event = JSON.parse(line);
+            if (event?.type === 'thread.started' && typeof event.thread_id === 'string') {
+              reportedSession = true;
+              onSession?.(event.thread_id);
+            }
+          } catch { /* ignore malformed partial lines */ }
+        }
+        return guardWindowsSetup ? stopForSandboxSetupError(line, stream) : undefined;
+      };
       const result = await invoke(exe, call.args, call.input, workspace, childEnv('antigravity>codex'),
-        deadline - Date.now(), signal, undefined, guardWindowsSetup ? stopForSandboxSetupError : undefined);
+        deadline - Date.now(), signal, undefined, guardWindowsSetup || onSession ? onLine : undefined);
       if (result.reason) {
         const info = partial(result.stdout);
         return {status: result.reason, ...(info.sessionId ? {sessionId: info.sessionId} : {}), ...(info.commands.length ? {commands: info.commands} : {})};
@@ -70,7 +84,12 @@ export function parse(result) {
     if(e.type==='thread.started') sessionId=e.thread_id;
     if(e.type==='turn.completed') {
       complete=true;
-      if (e.usage) tokenUsage={total:{inputTokens:e.usage.input_tokens,cachedInputTokens:e.usage.cached_input_tokens,outputTokens:e.usage.output_tokens}};
+      if (e.usage) tokenUsage={total:{
+        inputTokens:e.usage.input_tokens,
+        cachedInputTokens:e.usage.cached_input_tokens,
+        outputTokens:e.usage.output_tokens,
+        ...(e.usage.reasoning_output_tokens !== undefined ? {reasoningOutputTokens:e.usage.reasoning_output_tokens} : {})
+      }};
     }
     if(e.type==='turn.failed') error=e.error?.message || 'turn failed';
     if(e.type==='item.completed' && e.item?.type==='agent_message') answer=e.item.text;
@@ -81,7 +100,11 @@ export function parse(result) {
   try {
     const body=JSON.parse(answer);
     if (!['completed','partial','blocked'].includes(body.taskStatus) || typeof body.answer!=='string' ||
-        !Array.isArray(body.testsRun) || !Array.isArray(body.untested)) throw Error();
-    return {status:body.taskStatus==='completed'?'ok':body.taskStatus,sessionId,...(tokenUsage ? {tokenUsage} : {}),answer:typeof body.summary === 'string' && body.summary.trim() ? body.summary : body.answer,testsRun:body.testsRun,untested:body.untested,commands};
+        !Array.isArray(body.testsRun) || !body.testsRun.every(item => typeof item === 'string') ||
+        !Array.isArray(body.untested) || !body.untested.every(item => typeof item === 'string')) throw Error();
+    const handoff = typeof body.summary === 'string' && body.summary.trim() ? body.summary : body.answer;
+    const status = body.taskStatus === 'completed' ? 'ok' : body.taskStatus;
+    if (status === 'ok' && !handoff.trim()) return {status:'empty_response',sessionId,commands,answer:'',...(tokenUsage ? {tokenUsage} : {})};
+    return {status,sessionId,...(tokenUsage ? {tokenUsage} : {}),answer:handoff,testsRun:body.testsRun,untested:body.untested,commands};
   } catch {return {status:'protocol_error',sessionId,commands,answer:'',...(tokenUsage ? {tokenUsage} : {})}}
 }

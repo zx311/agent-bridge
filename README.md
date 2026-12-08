@@ -1,169 +1,156 @@
 # Local Agent Bridge
 
-让 Windows 上的 **Google Antigravity** 与 **OpenAI Codex** 像搭档一样直接协作。
+**English** | [中文](README.zh-CN.md)
 
-你无需额外购买 API Key，也无需在两个客户端之间来回复制代码——只要在任意一端用自然语言提出需求，**委派方**就会自动整理任务、通过本地 MCP 桥接把工作交给另一端，直接复用你本机已登录的官方订阅，并在本地控制面板里清晰呈现每轮协作记录。
+> Let **Google Antigravity** and **OpenAI Codex** work together like teammates on Windows.
 
----
+Ask in plain language from either client, and it automatically delegates the task to the other side—reusing the official subscriptions you are already signed into locally.
 
-## 能做什么
+## 🤝 What It Can Do
 
-两个方向是对等的双向协作，你可以随时让当前正在使用的 Agent 向另一端借力：
+| Direction | Common Tasks | Safety Boundaries |
+| :--- | :--- | :--- |
+| **Antigravity → Codex** | Q&A, code analysis, design proposals, code/doc reviews; built-in `sub-codex` for independent blind reviews; code edits and tests after your explicit approval. | Read-only by default. Edits and tests require your explicit approval and run in an isolated copy first unless you allow editing the project directly. |
+| **Codex → Antigravity** | Q&A, code analysis, architecture design, cross-reviews; code edits and targeted verification after your explicit approval. | Read-only by default. Automatically blocks `.env*`, private keys, credentials, and any path outside the current project directory. Edits and verification require your explicit approval and run in an isolated copy first unless you allow editing the project directly. |
 
-| 协作方向 | 支持的能力 | 安全边界 |
-| --- | --- | --- |
-| **Antigravity → Codex** | 提问、代码分析、方案设计、代码/文档审查；经你明确同意后，也可修改代码并运行测试。另提供内置原生子 Agent **`sub-codex`**，可脱离当前主对话上下文做客观盲审。 | 默认只读；改代码与跑测试必须经你明确授权，且默认先在独立副本中修改，只有明确要求时才会直接改动项目目录。 |
-| **Codex → Antigravity** | 提问、代码分析、方案设计、交叉审查（代码或文档），适合借用另一家模型的视角查漏补缺。 | 始终保持只读，不修改文件、不执行命令，且自动拦截 `.env`、私钥与项目目录外的敏感路径。 |
+## 💬 Example Prompts
 
-> **不需要记参数或模式名**：直接像平时聊天一样用自然语言提要求即可。委派方会自动判断该只读分析还是申请修改权限，并把目标、改动范围和验收标准整理清楚交给对方；遇到包含多个独立步骤的大需求，也会先简述计划，再分步委派并及时汇报进展。
+Just ask naturally in chat:
 
----
+### Code & Testing
 
-## 核心特色
+- "Ask Codex to inspect the login auth flow in this project for concurrency issues and suggest a minimal fix."
+- "Ask agy to add input validation to `src/router.ts` and run the related unit tests."
+- "Send `sub-codex` to do an independent blind review of the files I just changed, focusing on edge cases and regression risks."
 
-- **直接复用已有订阅，零额外 API 费用**：直接调用本机已登录的官方 `codex` 与 `agy` CLI，不读取、不透传任何 API Key，也不拷贝你的登录凭据。
-- **开箱即用，零第三方依赖**：仅需 Node.js `>= 22.14.0`，无需 `npm install`，两条命令即可完成体检与双端配置。
-- **直读项目 + 自动续聊**：对方直接按需读取你的项目文件，不用手动贴大段代码；同一项目默认延续上次上下文继续聊，若项目使用 Git 还会自动附带最新改动摘要。
-- **独立盲审子 Agent（`sub-codex`）**：在 Antigravity 中可直接指派 `sub-codex` 进行只读评审或方案评估，避免被主对话里的既有思路带偏。
-- **长任务不易超时中断**：耗时较长的深度审查或实现任务会自动在后台执行并分段等待，规避客户端单次调用超时，也避免超时后重复执行。
-- **干净的上下文隔离**：不把一端私有的全局提示词或插件乱转给另一端；开启新对话时仅将项目里的规范文档路径（如 `AGENTS.md`、`GEMINI.md`）告知对方按需查阅，跨项目个人偏好可在控制面板单独维护。
-- **本地可视化控制面板（0 模型额度）**：项目委派时自动在本地拉起，查看双端完整委派子对话、双方模型与上下文用量、切换默认模型与推理强度、管理会话绑定与环境体检，完全不消耗模型额度。
+### Splitting Work Across Agents
 
----
+- "Keep the frontend UI and interactions in agy, and delegate the backend API changes and unit tests to Codex."
+- "Implement the core logic according to the plan first, then send `sub-codex` for an independent review so we can fix any issues together."
+- "Ask agy to evaluate how `src/router.ts` is split up, then hand the conclusions to Codex to implement the refactor."
 
-## 使用样例
+### Non-Code Tasks
 
-安装完成后，直接在 Antigravity 或 Codex 的对话框里用自然语言提出需求即可：
+- "Ask agy to review this API design doc and flag any missing error or edge cases."
+- "Have Codex review this requirements spec and point out contradictions or ambiguous parts."
+- "Ask Codex to compare these two technical approaches and give a clear recommendation."
+- "Ask agy to polish these release notes so everyday users can read them easily."
 
-### 1. 在 Antigravity 中让 Codex 分析代码并续聊出方案
+### Sessions & Dashboard
 
-> 「让 Codex 帮我分析一下当前项目的登录鉴权流程，看看有没有并发或状态不一致的隐患。」
+- "Open the Bridge dashboard."
+- "Reset the Codex delegated session for this project and start a fresh conversation."
+- "Ask Codex for a one-off review with high reasoning effort without affecting this project's ongoing session."
 
-同一项目会自动记住这段讨论，你可以直接追问：
+## ✨ Key Features
 
-> 「接着刚才的讨论，让 Codex 给一个最小改动方案，先不要改代码。」
+- **Conversation-Bound Follow-Ups**: Repeated delegations in the same conversation/project stay bound to the same target session so context carries over automatically (with recent Git change summaries when available). Reset anytime or run one-off questions without touching the binding.
+- **Direct Local Project Reads**: Only the task and relevant paths are sent—the other agent reads local project files on demand instead of stuffing large file contents into the prompt, saving context.
+- **Background Long-Task Handling**: Heavy reviews or implementations run in the background in bounded steps so client timeouts won't interrupt or duplicate work.
+- **Clean Context Isolation**: Private global prompts and plugins are never leaked across clients. New sessions only pass project instruction file paths (such as `AGENTS.md` or `GEMINI.md`) to read on demand, while cross-project preferences live separately in the dashboard.
+- **Zero-Dependency Setup**: Requires only Node.js `>= 22.14.0`—no `npm install`, just two commands to check your environment and configure both clients.
+- **Local Dashboard**: Browse full cross-agent delegation transcripts, model and context usage, switch default models and reasoning effort, and manage session bindings visually.
 
-### 2. 在 Antigravity 中派 `sub-codex` 做独立盲审
+![Delegated Sub-Conversations Dashboard](public/dashboard-transcripts-en.png)
 
-> 「派 `sub-codex` 独立审查一下我刚改完的这几个文件，重点看边界条件和潜在回归风险。」
+## 🚀 Quick Start
 
-`sub-codex` 会在隔离的只读会话中查看相关改动并给出客观评审意见，不会改动项目文件。
+### 1. Prerequisites
 
-### 3. 在 Antigravity 中授权 Codex 修改代码并验证
+- **OS**: Windows 10 / 11
+- **Node.js**: `22.14.0` or later
+- **Official CLIs**: Official **Codex CLI** (signed in with ChatGPT) and/or **Antigravity CLI (`agy`)** installed and logged in
+- **Git (optional)**: Adds automatic change summaries to follow-up turns; everything works fine without it
 
-想先在安全副本里试改、看完再决定是否合入：
+### 2. Download & Install
 
-> 「让 Codex 在独立副本里实现刚才的缓存优化方案，并跑一下相关的单元测试。」
-
-确认可以直接改动当前项目时，明确授权即可：
-
-> 「同意直接修改当前项目文件，让 Codex 按方案完成改动并验证核心逻辑。」
-
-### 4. 在 Codex 中让 Antigravity 交叉评审方案或代码
-
-> 「让 Antigravity 帮我看看 `src/router.ts` 和 `src/auth.ts`，从结构和可维护性角度评审一下现在的拆分是否合理。」
-
-也可以针对非代码文档或纯文本方案直接征求第二意见：
-
-> 「让 Antigravity 帮我审一下这段接口设计说明，看看有没有遗漏的异常场景。」
-
-### 5. 用自然语言管理会话、模型与控制面板
-
-- 「帮我打开 Bridge 控制面板」——随时拉起本地面板查看完整子对话或调整配置。
-- 「重置当前项目的 Codex 委派会话，重新开始一个干净的新对话」——换话题或想清空旧上下文时使用。
-- 「这次让 Codex 用高推理强度做一次临时评审，不要影响当前项目的续聊记录」——单次临时提问不覆盖项目绑定。
-
----
-
-## 环境要求
-
-- **操作系统**：Windows 10 / 11
-- **Node.js**：`>= 22.14.0`
-- **官方 CLI**：已安装并登录官方 **Codex CLI**（ChatGPT 登录）和/或 **Antigravity CLI（`agy`）**
-- **Git**（可选）：用于自动附带 Git 仓库续聊变更摘要与改动清单，未安装不影响正常使用
-
----
-
-## 快速开始
-
-从 [GitHub Releases](https://github.com/zx311/agent-bridge/releases/latest) 下载 Windows ZIP 并解压。在解压目录打开 PowerShell，运行：
+Download the latest Windows ZIP from [GitHub Releases](https://github.com/zx311/agent-bridge/releases/latest) and extract it. Open PowerShell in the extracted folder and run:
 
 ```powershell
 node setup.mjs doctor
 node setup.mjs init
 ```
 
-安装完成后重新打开 Codex 和 Antigravity。两个宿主都通过固定路径运行 Bridge。配置保存在 `%LOCALAPPDATA%\LocalAgentBridge\config.local.json`，会话绑定和共享指令也在该数据目录中。
+Once the check passes, **reopen Codex and Antigravity** and you are ready to go.
 
-从源码安装时，也可以在源码目录运行 `node setup.mjs init`。已有源码安装迁移到发行版时，用 ZIP 中的 `node setup.mjs init "--config=<原 config.local.json 的路径>"` 导入配置。已存在发行版配置时，导入会停止并保留现有配置。
+> Configuration and session data are stored in `%LOCALAPPDATA%\LocalAgentBridge\config.local.json`. Setup pins your current Node 22+ executable path automatically, so switching Node versions later with tools like `nvm` won't break either client.
 
-### 查看版本、在线更新和回滚
+## 🖥️ Local Dashboard
 
-在控制面板的「设置 → 环境与版本」查看当前 Bridge 版本。点击「检查更新」获取最新稳定版，发现新版本时可以查看发布说明。通过 Windows 安装包安装的用户可以复制升级命令，在退出两端宿主和独立控制面板后执行。
+The first time you delegate a task, Bridge returns a local dashboard link. You can also say "Open the Bridge dashboard" in chat at any time.
+
+| Tab | What You Can Do |
+| :--- | :--- |
+| **Delegations** | View full cross-agent transcripts, models used, reasoning effort, and context usage. |
+| **Settings** | Switch default models and reasoning effort, configure dashboard launch behavior, and edit cross-project preferences. |
+| **Sessions** | Inspect project session bindings and reset a project's delegated context in one click. |
+| **Environment & Version** | Check your Bridge version, look for updates, inspect dependencies, and clear stale locks. |
+| **Logs** | View run timestamps and statuses (metadata only—**prompts and replies are never saved**). |
+
+## 🔒 Privacy & Security
+
+- **Local-Only**: Both the bridge server and dashboard run strictly on `127.0.0.1` and never upload your conversation data.
+- **No Credential Access**: Never reads or forwards `OPENAI_API_KEY`, `GOOGLE_API_KEY`, or other API key environment variables, and never copies account credentials.
+- **Path & Secret Protection**: Restricts access to the current project directory and blocks `.env*`, `.git`, private keys, and credential files.
+- **No Transcript Bodies Stored**: Local logs and state files keep metadata only, never your prompt text or model responses.
+
+## 🔄 Update, Rollback & Uninstall
+
+You can check for updates and copy the upgrade command from **Settings → Environment & Version** in the dashboard, or run these commands in PowerShell (close Codex, Antigravity, and any standalone dashboard before updating or rolling back):
 
 ```powershell
 $bridge = Join-Path $env:LOCALAPPDATA 'LocalAgentBridge\install\launcher.mjs'
+
+# Check current version / check for updates
 node --experimental-strip-types $bridge setup version
 node --experimental-strip-types $bridge setup update
 
-# 等委派结束，退出两端宿主和单独运行的控制面板后安装更新
+# Install update (verifies release signature; reopen both clients afterward)
 node --experimental-strip-types $bridge setup update --apply
 
-# 如需切回上一个版本，退出两端宿主和面板后运行
+# Roll back to the previous version
 node --experimental-strip-types $bridge setup rollback
+
+# Uninstall both client integrations
+node --experimental-strip-types $bridge setup uninstall
+
+# Open the dashboard manually
+node --experimental-strip-types $bridge dashboard
 ```
 
-更新命令通过 GitHub 查询稳定版。安装时校验发布签名，使用两种 MCP 工具列表做本地启动检查，通过后才切换版本。升级后重新打开宿主即可。卸载两端集成可运行 `node --experimental-strip-types $bridge setup uninstall`。
+## ❓ FAQ
 
----
-
-## 本地控制面板
-
-首次在项目中发起委派时，Bridge 会自动启动本地控制面板（支持应用内侧栏浏览器的客户端会自动打开，其余客户端会直接提供可点击的本地链接）。你也可以随时在对话中说「打开 Bridge 控制面板」，或运行 `node --experimental-strip-types $bridge dashboard`。从源码安装可直接运行 `node dashboard.mjs`。
-
-面板提供以下功能，均消耗 **0 模型额度**：
-
-1. **委派子对话查看器（主页）**：按最近活动浏览双端委派记录，清晰区分委派请求与完整回复，展示双方使用的模型、推理强度与上下文 Token 占比。
-2. **配置设置**：可视化选择 Antigravity 与 Codex 的默认模型及推理强度、开关项目规范文档提示，并编辑**跨项目共享偏好**（例如回复语言、代码审查重点，仅在新建对话时生效）。
-3. **会话绑定管理**：查看各项目的续聊绑定，支持一键重置或单独调整某个会话的模型/强度。
-4. **环境与版本体检**：查看 Bridge 版本、检查更新、查看依赖状态和清理异常残留锁，并可在需要时一键配置独立的 Codex `app-server` 登录目录。
-5. **运行日志**：仅记录时间、耗时、状态等元数据，**绝不落盘你的提问正文或模型回复**。
-
----
-
-## 隐私与安全说明
-
-- **本地运行**：桥接服务与控制面板仅在本机回环地址（`127.0.0.1`）运行。显式检查或安装更新时，安装命令访问 GitHub 的发行数据。
-- **凭据隔离**：绝不读取或透传 `OPENAI_API_KEY`、`GOOGLE_API_KEY` 等环境变量，也不拷贝你的账号凭据文件。
-- **目录与敏感文件防护**：所有项目路径访问均严格限制在当前项目目录内，阻断目录穿越与链接逃逸，并拦截 `.env*`、`.git`、私钥证书等敏感文件。
-- **不存对话正文**：Bridge 自身的运行日志与状态文件只保存元数据，不保存提示词、模型回答或跨项目指令正文。
-
----
-
-## 常见问题
-
-- **重新进入对话后控制面板显示断开怎么办？**
-  控制面板随当前对话的 MCP 服务一起退出。直接在对话里说「打开 Bridge 控制面板」，或手动运行 `node dashboard.mjs` 即可重新连接。
-- **为什么 Codex 委派给 Antigravity 不能修改代码？**
-  Codex → Antigravity 方向目前定位为纯只读协作（分析、规划、交叉审查），通过独立隔离工作区与路径守卫保障安全；如需改代码，请在 Antigravity 中委派给 Codex 并明确授权。
-- **在 Windows 上让 Codex 改代码时提示沙箱或目录权限错误怎么办？**
-  常见原因是项目目录的 Windows 所有者不是当前登录用户（例如曾由沙箱账户创建）。可在管理员 PowerShell 中将目录所有权归还当前用户并重置继承权限：
-  ```powershell
-  icacls "<项目目录>" /setowner "<你的用户名>" /T /C
-  icacls "<项目目录>" /reset /T /C
-  ```
-- **需要给 Codex `app-server` 配置独立隔离目录怎么做？**
-  日常默认策略会自动选择可用的安全方式；如果你希望为 `app-server` 单独准备干净目录，可在控制面板「配置设置」点击「配置独立目录并登录」，或运行 `node setup.mjs app-server` 并按提示完成官方 ChatGPT 登录。
-  独立目录可以保留 Codex 自动写入的项目可信记录。默认项目绑定会继续使用原会话。若目录含自定义配置、钩子或规则，旧版 `app-server` 的隔离检查仍会拒绝运行。
-
----
-
-## 开发者与贡献者
-
-运行全量离线测试（纯本地模拟，**0 模型额度**）：
+**1. The dashboard says disconnected after I start a new chat.**  
+The dashboard shuts down with the previous chat session. Just say "Open the Bridge dashboard" in your new chat, or launch it manually in PowerShell:
 
 ```powershell
-npm test
-# 或：
-node --experimental-strip-types --test test/bridge.test.ts
+$bridge = Join-Path $env:LOCALAPPDATA 'LocalAgentBridge\install\launcher.mjs'
+node --experimental-strip-types $bridge dashboard
 ```
+
+(If you installed from source, run `node dashboard.mjs` inside the repository folder.)
+
+**2. Codex hits sandbox or permission errors when editing files on Windows.**  
+This usually happens when the project folder is not owned by your current Windows user. Run PowerShell as Administrator to restore ownership and reset inherited permissions:
+
+```powershell
+icacls "<project-dir>" /setowner "<your-username>" /T /C
+icacls "<project-dir>" /reset /T /C
+```
+
+**3. How do I set up a dedicated directory for Codex `app-server`?**  
+The default setup works for most users. If you want an isolated directory for `app-server`, click **Configure isolated home & sign in** in the dashboard Settings, or run `node setup.mjs app-server` and follow the prompts.
+
+## 🛠️ Development & Running from Source
+
+Install from source, open the dashboard, or run the full offline test suite (fully mocked locally, **0 model quota**):
+
+```powershell
+node setup.mjs init
+node dashboard.mjs
+npm test
+```
+
+## 📄 License
+
+Licensed under the [MIT License](LICENSE).

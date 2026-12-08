@@ -1,4 +1,5 @@
 import {createHash, sign} from 'node:crypto';
+import {execFileSync} from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -7,7 +8,15 @@ import {validVersion} from '../launcher.mjs';
 import {bundleName, signatureName, openBundle, rootFiles, runtimeFile} from '../src/release-format.mjs';
 
 const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const publicExtras = ['.gitignore', '.github/workflows/release.yml', 'scripts/release.mjs'];
+const publicExtras = ['.gitignore', '.github/workflows/release.yml', 'README.zh-CN.md', 'scripts/release.mjs'];
+
+export function assertTrackedInGit(root, names) {
+  const tracked = new Set(execFileSync('git', ['-C', root, 'ls-files', '--cached', '-z', '--', '.'], {
+    encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, windowsHide: true
+  }).split('\0').filter(Boolean));
+  const untracked = Array.from(names).filter(name => !tracked.has(name));
+  if (untracked.length) throw Error(`Untracked release files: ${untracked.join(', ')}`);
+}
 
 async function filesIn(directory, relative = '') {
   const entries = await fs.readdir(path.join(directory, relative), {withFileTypes: true});
@@ -39,7 +48,11 @@ export async function readRuntime(root) {
     const contents = await fs.readFile(file);
     if (name === 'README.md') {
       // Private documentation links are omitted from the public copies.
-      files.set(name, Buffer.from(contents.toString('utf8').split(/\r?\n详细技术契约、架构与开发规范请查阅：/)[0].trimEnd() + '\n'));
+      const text = contents.toString('utf8');
+      const marker = /\r?\n<!--\s*private-docs-start\s*-->|\r?\n详细技术契约、架构与开发规范请查阅：/;
+      const trimmed = text.split(marker)[0].trimEnd() + '\n';
+      if (/\(docs\/[a-z0-9-]+\.md\)/i.test(trimmed)) throw Error('Public README still links private docs');
+      files.set(name, Buffer.from(trimmed));
     } else {
       files.set(name, contents);
     }
@@ -61,25 +74,33 @@ async function writeFiles(target, files) {
   }
 }
 
-async function snapshot(target) {
+async function snapshot(target, strictGit) {
   const files = await readRuntime(source);
+  const realSource = await fs.realpath(source);
   for (const name of [...publicExtras, ...await filesIn(source, 'test')]) {
     if (/^test\/live-/.test(name)) continue;
     if (!publicExtras.includes(name) && !/^test\/(?:fixtures\/)?[a-z0-9-]+(?:\.test)?\.(?:ts|cjs)$/.test(name)) {
       throw Error(`Unexpected public test file: ${name}`);
     }
-    files.set(name, await fs.readFile(path.join(source, name)));
+    const file = path.join(source, name);
+    const real = await fs.realpath(file);
+    if (path.relative(path.join(realSource, name), real) || !(await fs.lstat(file)).isFile()) {
+      throw Error(`Unsafe snapshot file: ${name}`);
+    }
+    files.set(name, await fs.readFile(file));
   }
+  if (strictGit) assertTrackedInGit(source, files.keys());
   await fs.mkdir(target);
   await writeFiles(target, files);
   console.log(`Exported ${files.size} public files to ${target}`);
 }
 
 async function pack(target) {
+  const files = await readRuntime(source);
+  assertTrackedInGit(source, files.keys());
   const key = process.env.BRIDGE_RELEASE_SIGNING_KEY ||
     (process.env.BRIDGE_RELEASE_SIGNING_KEY_FILE && await fs.readFile(process.env.BRIDGE_RELEASE_SIGNING_KEY_FILE, 'utf8'));
   if (!key) throw Error('Release signing key required');
-  const files = await readRuntime(source);
   const version = JSON.parse(files.get('package.json').toString()).version;
   const tag = process.env.RELEASE_TAG || (process.env.GITHUB_REF_TYPE === 'tag' ? process.env.GITHUB_REF_NAME : '');
   if (!validVersion(version) || (tag && tag !== 'v' + version)) {
@@ -94,14 +115,15 @@ async function pack(target) {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [action, argument] = process.argv.slice(2);
-  if (action === 'snapshot' && argument) await snapshot(path.resolve(argument));
+  const [action, ...args] = process.argv.slice(2);
+  const argument = action === 'snapshot' ? args.find(arg => arg !== '--strict-git') : args[0];
+  if (action === 'snapshot' && argument) await snapshot(path.resolve(argument), args.includes('--strict-git') || process.env.CI === 'true');
   else if (action === 'pack') await pack(path.resolve(argument || 'release-out'));
   else if (action === 'hash' && argument) {
     const input = path.resolve(argument);
     console.log(createHash('sha256').update(await fs.readFile(input)).digest('hex') + '  ' + path.basename(input));
   } else {
-    console.error('Usage: node scripts/release.mjs snapshot <empty-path> | pack [new-path] | hash <file>');
+    console.error('Usage: node scripts/release.mjs snapshot <empty-path> [--strict-git] | pack [new-path] | hash <file>');
     process.exitCode = 1;
   }
 }

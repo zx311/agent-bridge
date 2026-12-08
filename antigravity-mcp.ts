@@ -1,95 +1,131 @@
+import {readFileSync} from 'node:fs';
 import {createInterface} from 'node:readline';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath, pathToFileURL} from 'node:url';
 import {delegate, MAX_DELEGATION_INPUT_CHARS, MAX_DELEGATION_PATHS, session, validate, validateAgy, validateSession} from './src/bridge.ts';
-import {modes} from './src/adapters/types.ts';
+import {validateConfigObject, type AutoOpenDashboard} from './src/config.ts';
+import {bridgeConfig} from './launcher.mjs';
 import {closeServers} from './src/adapters/select.ts';
 import {dashboardPath, startDashboard, type DashboardHandle} from './src/dashboard-server.ts';
 import {ASYNC_DEFAULT_TIMEOUT_MS, DEFAULT_JOB_WAIT_MS, JobManager, MAX_JOB_WAIT_MS, MIN_JOB_WAIT_MS, validateJobRequest} from './src/jobs.ts';
 
+import {modes} from './src/adapters/types.ts';
 const versions = ['2025-11-25','2025-06-18','2025-03-26','2024-11-05'];
-const projectDir = {type:'string',description:'Absolute project directory. Read-only modes can read the project. paths indicate priority files.'};
+const MAX_RPC_LINE_BYTES = 1024 * 1024;
+const bridgeVersion = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
+const projectDir = {type:'string',description:'Absolute project directory.'};
 const input = {type:'string',minLength:1,maxLength:MAX_DELEGATION_INPUT_CHARS,
-  description:'Aim for at most 3000 Unicode characters; keep essential context up to the hard limit. Write the goal, allowed edits, essential constraints and acceptance criteria in a few bullets. Assign each check once: name only child-owned focused checks or explicitly assign none. Reserve final integration and environment-specific checks for the host. Reuse passing testsRun for the same command, relevant code and environment; revisit failed, missing or stale checks. Omit repeated implementation details and broad test plans.'};
-const paths = {type:'array',maxItems:MAX_DELEGATION_PATHS,items:{type:'string'},description:'Send only essential relative paths. Each entry counts toward the limit.'};
-const conversationId = {type:'string',minLength:1,maxLength:512};
-const reviewContext = {type:'string',maxLength:6000,description:'Optional for review: a short approved excerpt, relevant constraints or before/after facts. Put the specific decision or question in input.'};
-const requestKey = {type:'string',format:'uuid',description:'Save a distinct UUID before submitting each authorized step. On timeout or lost reply, recover that step via the matching job tool with this UUID as jobId. Keep the original key for retries.'};
-const reviewBase = {type:'string',description:'For code review, provide HEAD or a baseline commit and explicit authorized text file paths for a bounded diff. For documents or no Git, put a short excerpt, constraints and a specific question in input.'};
-const inputBudget = `Before drafting input, budget 3000 Unicode code points. Pick essential evidence and acceptance criteria first. If they will exceed ${MAX_DELEGATION_INPUT_CHARS}, shorten the scope description or split independent deliverables before drafting. When local counting is available, check the finished input before submission.`;
-const delegationContext = inputBudget + ' Send a concise task, key constraints and essential evidence. Use reviewBase with approved files for a bounded diff, or reviewContext for short excerpts. Omit host prompts and project rule text.';
-const hostAssignment = 'For an authorized delegation, turn the user\'s natural-language request into a brief yourself. Derive the goal, scope and acceptance criteria. Assign one owner per deliverable and check. Pass confirmed facts and accessible evidence or an approved redacted sample. Leave investigation and implementation to the owner. Handle host-only evidence and final acceptance yourself. Ask the user only when missing intent or permission materially changes the work.';
-const stagedDelegation = hostAssignment + ' When the request has independently verifiable deliverables, show a short plan in the user chat and delegate one step at a time. Keep tightly coupled work together. After each step, inspect its actual result (await background work first). Post 1-2 sentences in the user chat with the outcome and verification or blocker before starting the next step. Continue within the original authorization without asking between steps. Resolve unknown outcomes using the original requestKey and pause dependent steps on failure. Finish with one summary of deliverables, verification and remaining work.';
-const stagedReview = 'The parent host plans the stages and posts each update in the user chat. Return the result of this single authorized review step to the parent before it dispatches the next.';
-const dashboardInstruction = `When a project delegation returns dashboard.url or open_dashboard returns url, navigate to that exact loopback URL in the current conversation's built-in side-panel browser. Reuse a tab in this conversation at 127.0.0.1 with pathname ${dashboardPath} when possible, even if its port has changed. Only navigate; do not inspect dashboard content. If in-app browsing is unavailable or blocked, offer the link. Keep following nextAction for a running job. Use open_dashboard on request to recover a disconnected panel or an expired link.`;
+  description:'Target <=3000 Unicode chars (hard limit 4000). Concise bullets: goal, scope, exact constraints, acceptance, and sandbox-runnable child checks only.'};
+const paths = {type:'array',maxItems:MAX_DELEGATION_PATHS,items:{type:'string'},description:'Up to 5 essential relative paths.'};
+const conversationId = {type:'string',format:'uuid',
+  description:'Current host conversation UUID for 1:1 binding (in Antigravity use Conversation ID; otherwise keep one fresh non-placeholder UUID for this conversation only). Never reuse across different host conversations.'};
+const sessionConversationId = {type:'string',minLength:1,maxLength:512,
+  description:'Target host conversation UUID (required for status/reset/set_overrides; optional filter for list; legacy IDs accepted for status/reset cleanup).'};
+const reviewContext = {type:'string',maxLength:6000,description:'Optional review-only short approved excerpt or constraints.'};
+const requestKey = {type:'string',format:'uuid',description:'Save a distinct UUID before each authorized step; reuse it to recover via the matching job tool on timeout/lost reply.'};
+const reviewBase = {type:'string',description:'Optional review-only baseline commit (HEAD or 7-64 hex) with explicit text paths for bounded diff.'};
+const hostGuidance = `Keep 1:1 host-to-child binding: pass the current host conversation UUID as conversationId (in Antigravity use your Conversation ID; otherwise generate one fresh UUID per host conversation and reuse it only within that conversation, never reusing another conversation's ID from list or any shared project ID); pass newSession: true or ephemeral: true only when the user explicitly requests a new child session. Before drafting input, budget 3000 Unicode code points (hard max ${MAX_DELEGATION_INPUT_CHARS}); shorten or split independent deliverables if exceeded, and keep each write step tightly scoped (avoid bundling multiple large file rewrites into one turn) to limit polling and rework. For authorized delegations, turn the user's natural-language request into a brief yourself with one owner per deliverable and check; state concrete syntax, compatibility, and style constraints up front, assign only checks runnable in the child's sandbox (keep host-only runtimes/linters on the host and mark them host-owned), and omit host prompts and project rule text. For multi-deliverable requests, post a short plan, delegate one step at a time, inspect actual results (prefer git diff over re-reading whole files, and run linters in error-only/quiet mode on noisy legacy files), post 1-2 sentences in the user chat with outcome/verification or blocker before starting the next step, reuse the original requestKey on lost replies, pause dependent steps on failure, and finish with one summary.`;
+const stagedReview = 'The parent host plans stages and posts user updates; return this single review step result.';
+const dashboardGuidance = (mode: AutoOpenDashboard) => mode === 'off'
+  ? 'Use open_dashboard when the user asks to view the local dashboard.'
+  : mode === 'browser'
+    ? `When a project delegation returns dashboard.url or open_dashboard returns url, navigate to that loopback URL in the built-in side-panel browser (reuse 127.0.0.1 tab at pathname ${dashboardPath}). Only navigate; do not inspect dashboard content. If unavailable, offer the link.`
+    : `When a project delegation returns dashboard.url or open_dashboard returns url, share that loopback link with the user (do not auto-launch browser automation unless requested; if opening in the built-in side-panel browser, reuse 127.0.0.1 tab at pathname ${dashboardPath}).`;
 const jobSchema = {
   type:'object',additionalProperties:false,required:['action'],properties:{
     action:{type:'string',enum:['status','wait','join','cancel','list']},
-    jobId:{type:'string',description:'Job UUID returned by an async delegation call. Required for status, wait, and cancel.'},
-    waitMs:{type:'integer',minimum:MIN_JOB_WAIT_MS,maximum:MAX_JOB_WAIT_MS,description:'Bounded wait duration in ms for action=wait (default and max 150000; use a shorter wait with a shorter RPC deadline).'}
+    jobId:{type:'string',description:'Job UUID from an async delegation call.'},
+    waitMs:{type:'integer',minimum:MIN_JOB_WAIT_MS,maximum:MAX_JOB_WAIT_MS,description:'Bounded wait ms for action=wait (default/max 150000).'}
   }
 };
-const toolList = [{
-  name:'ask_codex',
-  description:`Delegate an explicitly authorized request to Codex. ${stagedDelegation} ${delegationContext} With projectDir, omit conversationId to reuse the project default. Use newSession to start fresh. For long tasks use async and the returned codex_job wait immediately. Completion wakes the pending call; only re-arm it on running. Use a local loop when available. Writing and focused regression checks require allowWrite. Scratch is the default write target. Report Windows sandbox setup errors and stop automatic retries.`,
-  inputSchema:{type:'object',additionalProperties:false,required:['input','requestKey'],properties:{
-    input, mode:{type:'string',enum:modes,default:'ask'},
-    requestKey,projectDir,reviewBase,reviewContext,paths,conversationId,
-    newSession:{type:'boolean'},ephemeral:{type:'boolean',description:'Use only when the user requests a temporary conversation. Projects bind by default.'},allowWrite:{type:'boolean'},
-    async:{type:'boolean',description:'Start in the background and return a jobId immediately (default timeoutMs 600000 when omitted). Wait or cancel via codex_job.'},
-    fork:{type:'boolean',description:'Review an existing read-only binding in a separate app-server thread.'},
-    maxCommands:{type:'integer',minimum:1,maximum:1000,description:'Allow up to this many commands in an app-server turn; interrupt when the next command starts.'},
-    writeTarget:{type:'string',enum:['scratch','workspace']},model:{type:'string'},effort:{type:'string'},
-    timeoutMs:{type:'integer',minimum:100,maximum:3600000}
-  }}
-},{
-  name:'codex_session',description:'Inspect, reset, or change per-conversation overrides locally. Omit conversationId with projectDir to target the project default binding; omit projectDir for an unscoped conversation. list can filter across projects. Default scope is ro for targeted actions, all for list. Null removes an override.',
+const reviewModes = ['ask','analyze','plan','review'];
+const dashboardTool = {
+  name:'open_dashboard',
+  description:`Start or reuse the local Web Dashboard (127.0.0.1${dashboardPath}) for settings, bindings, and read-only transcripts.`,
+  inputSchema:{type:'object',additionalProperties:false,properties:{}}
+};
+const codexSessionTool = {
+  name:'codex_session',description:'Locally inspect, reset, or set per-conversation model/effort overrides (conversationId required except list; default scope ro, all for list; null clears override).',
   inputSchema:{type:'object',additionalProperties:false,required:['action'],properties:{
-    action:{type:'string',enum:['status','reset','list','set_overrides']},conversationId,projectDir,
+    action:{type:'string',enum:['status','reset','list','set_overrides']},conversationId:sessionConversationId,projectDir,
     scope:{type:'string',enum:['ro','rw-scratch','rw-workspace','all']},
     model:{type:['string','null']},effort:{type:['string','null']}
   }}
-},{
-  name:'codex_job',description:'Inspect, wait on, cancel, or list local background jobs started via ask_codex with async: true. Use bounded wait with an RPC deadline; use join only when long waits are supported. Cancelling join leaves the job running. Completion wakes wait immediately. Its 150000ms default and maximum is a watchdog; only repeat on running, with the same jobId.',
-  inputSchema:jobSchema
-}];
-const dashboardTool = {
-  name:'open_dashboard',
-  description:`Start, reopen or reuse the local Web Dashboard for settings, bindings and read-only transcript viewing. Navigate the existing 127.0.0.1${dashboardPath} tab in this conversation to the returned URL when possible.`,
-  inputSchema:{type:'object',additionalProperties:false,properties:{}}
 };
-
-const reviewModes = ['ask','analyze','plan','review'];
-toolList.push({
-  name:'review_codex', description:`Delegate an explicitly authorized read-only inquiry from a native subagent. ${stagedReview} ${delegationContext} Project reviews reuse a dedicated review binding. Use ephemeral only when the user requests a temporary review. For long reviews use async only when codex_job is available for bounded wait.`,
-  inputSchema:{type:'object',additionalProperties:false,required:['input','requestKey'],properties:{
+const codexJobTool = {
+  name:'codex_job',description:'Inspect, wait/join, cancel, or list background ask_codex jobs. Wait wakes on completion; repeat wait only while running with the same jobId.',
+  inputSchema:jobSchema
+};
+const reviewCodexTool = {
+  name:'review_codex', description:`Read-only Codex inquiry for subagents. ${stagedReview} Bind 1:1 using this subagent's current Conversation ID UUID as conversationId (never share across conversations); pass newSession or ephemeral only when explicitly asked for a fresh review session.`,
+  inputSchema:{type:'object',additionalProperties:false,required:['input','requestKey','conversationId'],properties:{
     input,mode:{type:'string',enum:reviewModes},
-    ephemeral:{type:'boolean'},async:{type:'boolean'},requestKey,projectDir,reviewBase,reviewContext,paths
+    newSession:{type:'boolean',description:'Start a new review session for this subagent only when explicitly requested.'},
+    ephemeral:{type:'boolean',description:'One-off session without reading/writing bindings; use only when explicitly requested.'},async:{type:'boolean'},
+    model:{type:'string'},effort:{type:'string'},
+    requestKey,conversationId,projectDir,reviewBase,reviewContext,paths
   }}
-}, dashboardTool);
-
-const reverseTools = [{
-  name:'ask_agy',
-  description:`Delegate to Google Antigravity when requested. ${stagedDelegation} ${delegationContext} New project sessions (including ephemeral) require at least one relative path. Follow-ups may omit paths. With projectDir, omit conversationId to reuse the project default. Use newSession to start fresh. For long tasks use async and follow the returned nextAction.`,
-  inputSchema:{type:'object',additionalProperties:false,required:['input','requestKey'],properties:{
-    input,mode:{type:'string',enum:reviewModes},
-    requestKey,projectDir,reviewBase,reviewContext,paths,conversationId,
-    newSession:{type:'boolean'},ephemeral:{type:'boolean',description:'Projects bind by default. Use only for an explicitly requested temporary conversation.'},
-    async:{type:'boolean',description:'Start in the background and return a jobId immediately (default timeoutMs 600000 when omitted). Join or cancel via agy_job.'},
+};
+function buildToolList(readOnly = false) {
+  const askProperties: Record<string, any> = {
+    input, mode:{type:'string',enum:readOnly ? reviewModes : modes,default:'ask'},
+    requestKey,conversationId,projectDir,reviewBase,reviewContext,paths,
+    newSession:{type:'boolean',description:'Start a new child session for this host conversation only when the user explicitly requests one.'},
+    ephemeral:{type:'boolean',description:'One-off session without reading/writing bindings; use only when the user explicitly requests a temporary session.'},
+    async:{type:'boolean',description:'Run in background (default timeoutMs 600000); follow returned codex_job nextAction.'},
+    fork:{type:'boolean',description:'Fork existing read-only binding for this conversationId in app-server.'},
+    maxCommands:{type:'integer',minimum:1,maximum:1000,description:'App-server command limit.'},
     model:{type:'string'},effort:{type:'string'},
     timeoutMs:{type:'integer',minimum:100,maximum:3600000}
-  }}
-},{
-  ...toolList[1], name:'agy_session', description:'Inspect or update only the local Antigravity read-only bindings. Omit conversationId with projectDir to target the project default binding. Reset removes the local mapping. Null removes a model/effort override.',
-  inputSchema:{...toolList[1].inputSchema,properties:{...toolList[1].inputSchema.properties,scope:{type:'string',enum:['ro','all']}}}
-},{
-  name:'agy_job',description:'Inspect, wait on, cancel, or list local background jobs started via ask_agy with async: true. Use bounded wait with an RPC deadline; use join only when long waits are supported. Cancelling join leaves the job running. Completion wakes wait immediately. Its 150000ms default and maximum is a watchdog; only repeat on running, with the same jobId.',
-  inputSchema:jobSchema
-}, dashboardTool];
+  };
+  if (!readOnly) {
+    askProperties.allowWrite = {type:'boolean'};
+    askProperties.writeTarget = {type:'string',enum:['scratch','workspace']};
+  }
+  return [{
+    name:'ask_codex',
+    description: readOnly
+      ? 'Delegate an authorized read-only request to Codex. Bind 1:1 with the current host conversation UUID via conversationId (never share across host conversations). Pass newSession/ephemeral only when the user explicitly asks for a new child session. Use async for long tasks.'
+      : 'Delegate an authorized request to Codex. Bind 1:1 with the current host conversation UUID via conversationId (never share across host conversations). Pass newSession/ephemeral only when the user explicitly asks for a new child session. Writing/verify require allowWrite (default scratch). Stop automatic retries on Windows sandbox setup errors. Use async for long tasks.',
+    inputSchema:{type:'object',additionalProperties:false,required:['input','requestKey','conversationId'],properties:askProperties}
+  }, codexSessionTool, codexJobTool, reviewCodexTool, dashboardTool];
+}
+const toolList = buildToolList(false);
 
-export function serve(input = process.stdin, output = process.stdout, ask = delegate, manage = session, client: 'codex'|'antigravity' = 'antigravity', receiptState?:string) {
+function buildReverseTools(readOnly = false) {
+  const askProperties: Record<string, any> = {
+    input,mode:{type:'string',enum:readOnly ? reviewModes : modes,default:'ask'},
+    requestKey,conversationId,projectDir,reviewBase,reviewContext,paths,
+    newSession:{type:'boolean',description:'Start a new child session for this host conversation only when the user explicitly requests one.'},
+    ephemeral:{type:'boolean',description:'One-off session without reading/writing bindings; use only when the user explicitly requests a temporary session.'},
+    async:{type:'boolean',description:'Run in background (default timeoutMs 600000); follow returned agy_job nextAction.'},
+    model:{type:'string'},effort:{type:'string'},
+    timeoutMs:{type:'integer',minimum:100,maximum:3600000}
+  };
+  if (!readOnly) {
+    askProperties.allowWrite = {type:'boolean'};
+    askProperties.writeTarget = {type:'string',enum:['scratch','workspace']};
+  }
+  return [{
+    name:'ask_agy',
+    description: readOnly
+      ? 'Delegate an authorized read-only request to Google Antigravity. New project read-only sessions require >=1 relative path. Bind 1:1 with the current host conversation UUID via conversationId (keep one fresh UUID per host conversation; never share across host conversations). Pass newSession/ephemeral only when the user explicitly asks for a new child session. Use async for long tasks.'
+      : 'Delegate an authorized request to Google Antigravity. New project read-only sessions require >=1 relative path. Writing/verify require allowWrite (default scratch). Bind 1:1 with the current host conversation UUID via conversationId (keep one fresh UUID per host conversation; never share across host conversations). Pass newSession/ephemeral only when the user explicitly asks for a new child session. Use async for long tasks.',
+    inputSchema:{type:'object',additionalProperties:false,required:['input','requestKey','conversationId'],properties:askProperties}
+  },{
+    ...codexSessionTool, name:'agy_session', description:'Locally inspect, reset, or set overrides on Antigravity bindings (conversationId required except list; default scope ro, all for list; null clears override).',
+    inputSchema:{...codexSessionTool.inputSchema,properties:{...codexSessionTool.inputSchema.properties,scope:{type:'string',enum:readOnly ? ['ro','all'] : ['ro','rw-scratch','rw-workspace','all']}}}
+  },{
+    name:'agy_job',description:'Inspect, wait/join, cancel, or list background ask_agy jobs. Cancelling wait/join leaves the job running.',
+    inputSchema:jobSchema
+  }, dashboardTool];
+}
+const reverseTools = buildReverseTools(false);
+
+export function serve(input = process.stdin, output = process.stdout, ask = delegate, manage = session, client: 'codex'|'antigravity' = 'antigravity', receiptState?:string, options: {readOnly?: boolean; autoOpenDashboard?: AutoOpenDashboard} = {}) {
   const reverse = client === 'codex';
+  const readOnly = !!options.readOnly;
   const provider = reverse ? 'agy' : 'codex';
-  const tools = reverse ? reverseTools : toolList;
+  const tools = reverse ? (readOnly ? buildReverseTools(true) : reverseTools) : (readOnly ? buildToolList(true) : toolList);
   const runningReceipt = result => ({...result,nextAction:{tool:provider+'_job',arguments:reverse ?
     {action:'join',jobId:result.jobId} : {action:'wait',jobId:result.jobId,waitMs:DEFAULT_JOB_WAIT_MS}}});
   const active = new Map<string | number,AbortController>();
@@ -97,6 +133,13 @@ export function serve(input = process.stdin, output = process.stdout, ask = dele
   let dashboard: Promise<DashboardHandle> | undefined;
   let dashboardOffered = false;
   let closed = false;
+  const resolveAutoDashboard = (): AutoOpenDashboard => {
+    if (options.autoOpenDashboard) return options.autoOpenDashboard;
+    try {
+      const cfg = validateConfigObject(JSON.parse(readFileSync(bridgeConfig(fileURLToPath(new URL('.', import.meta.url))), 'utf8').replace(/^\uFEFF/, '')));
+      return cfg.autoOpenDashboard ?? 'link';
+    } catch { return 'link'; }
+  };
   function ensureDashboard() {
     dashboard ??= startDashboard({state:receiptState}).catch(error => {
       dashboard = undefined;
@@ -104,9 +147,12 @@ export function serve(input = process.stdin, output = process.stdout, ask = dele
     });
     return dashboard;
   }
-  const send = value => output.write(JSON.stringify({jsonrpc:'2.0',...value})+'\n');
+  const send = value => { if (!output.writableEnded && !output.destroyed) output.write(JSON.stringify({jsonrpc:'2.0',...value})+'\n'); };
   async function dispatch(line: string) {
     if (!line.trim()) return;
+    if (Buffer.byteLength(line, 'utf8') > MAX_RPC_LINE_BYTES) {
+      send({id:null,error:{code:-32600,message:'Request too large'}}); return;
+    }
     let msg;
     try {msg = JSON.parse(line);} catch {send({id:null,error:{code:-32700,message:'Parse error'}}); return;}
     if (!msg || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
@@ -115,20 +161,27 @@ export function serve(input = process.stdin, output = process.stdout, ask = dele
     const {id, method, params} = msg;
     if (method === 'notifications/cancelled') {active.get(params?.requestId)?.abort(); return;}
     if (id === undefined) return;
+    if (typeof id !== 'string' && typeof id !== 'number') {
+      send({id:null,error:{code:-32600,message:'Invalid request ID'}}); return;
+    }
     const reply = result => send({id,result});
     const error = (code,message,data = undefined) => send({id,error:{code,message,data}});
     if (active.has(id)) return error(-32600,'Duplicate request ID');
     switch (method) {
-      case 'initialize': return reply({
-        protocolVersion:versions.includes(params?.protocolVersion) ? params.protocolVersion : versions[0],
-        capabilities:{tools:{}},serverInfo:{name:'local-codex-bridge',version:'2.0.0'},
-        instructions:[inputBudget, stagedDelegation, ...(reverse ? [] : [stagedReview]), dashboardInstruction,
-          reverse ? 'In Codex desktop, use @Browser.' : 'In Antigravity App, use its built-in browser for agents when available. If browser automation would use external Chrome, offer the link instead.'
-        ].join(' ')
-      });
+      case 'initialize': {
+        const dashMode = resolveAutoDashboard();
+        return reply({
+          protocolVersion:versions.includes(params?.protocolVersion) ? params.protocolVersion : versions[0],
+          capabilities:{tools:{}},serverInfo:{name:'local-codex-bridge',version:bridgeVersion},
+          instructions:[hostGuidance, ...(reverse ? [] : [stagedReview]), dashboardGuidance(dashMode)].join(' ')
+        });
+      }
       case 'ping': return reply({});
       case 'tools/list': return reply({tools});
       case 'tools/call': {
+        if (process.env.AGENT_BRIDGE_CHAIN) {
+          return reply({isError:true,content:[{type:'text',text:JSON.stringify({status:'recursive_call'})}]});
+        }
         const review = params?.name === 'review_codex';
         const isDashboard = params?.name === 'open_dashboard';
         const isJob = params?.name === 'codex_job' || params?.name === 'agy_job';
@@ -138,7 +191,7 @@ export function serve(input = process.stdin, output = process.stdout, ask = dele
           if (typeof args !== 'object' || Array.isArray(args) || Object.keys(args).length) return error(-32602,'invalid_arguments');
           try {
             const handle = await ensureDashboard();
-            return reply({isError:false,content:[{type:'text',text:JSON.stringify({status:'ok',url:handle.url,origin:handle.origin})}]});
+            return reply({isError:false,content:[{type:'text',text:JSON.stringify({status:'ok',url:handle.issueLaunchUrl(),origin:handle.origin})}]});
           } catch { return error(-32603,'Dashboard failed to start'); }
         }
         if (isJob) {
@@ -158,9 +211,14 @@ export function serve(input = process.stdin, output = process.stdout, ask = dele
         let runAsync = false;
         if (review) {
           if (!args || typeof args !== 'object' || Array.isArray(args) ||
-              Object.keys(args).some(key => !['input','mode','projectDir','paths','reviewBase','reviewContext','ephemeral','async','requestKey'].includes(key)) ||
+              Object.keys(args).some(key => !['input','mode','projectDir','paths','reviewBase','reviewContext','conversationId','newSession','ephemeral','async','model','effort','requestKey'].includes(key)) ||
               !reviewModes.includes(args.mode ?? 'review')) return error(-32602,'Read-only review arguments required');
-          args = {...args,mode:args.mode ?? 'review',ephemeral:args.ephemeral ?? !args.projectDir,...(args.projectDir ? {conversationId:'__project_review__'} : {})};
+          args = {...args,mode:args.mode ?? 'review'};
+        }
+        if (readOnly && (params.name === 'ask_codex' || params.name === 'ask_agy') && args && typeof args === 'object' && !Array.isArray(args)) {
+          if (args.allowWrite !== undefined || args.writeTarget !== undefined || (args.mode !== undefined && !reviewModes.includes(args.mode))) {
+            return error(-32602,'Read-only server mode');
+          }
         }
         if (isAsk && args && typeof args === 'object' && !Array.isArray(args) && Object.hasOwn(args, 'async')) {
           if (typeof args.async !== 'boolean') return error(-32602, 'invalid_arguments');
@@ -180,6 +238,11 @@ export function serve(input = process.stdin, output = process.stdout, ask = dele
         }
         catch (err) {
           if (err.message === 'input_too_long') return error(-32602,err.message,{maxLength:MAX_DELEGATION_INPUT_CHARS,hint:'No job started. Aim for 3000 characters or fewer. Choose whether to shorten the same step or split independently verifiable deliverables before submitting again. Do not retry unchanged.'});
+          if (err.message === 'conversation_required' || err.message === 'invalid_conversation') {
+            return error(-32602,err.message,{hint:isAsk
+              ? 'No job started. Pass the current host conversation UUID as conversationId for 1:1 binding (in Antigravity use Conversation ID; otherwise generate one fresh non-placeholder UUID for this conversation and reuse it only within this conversation), or set ephemeral: true for an explicit one-off session.'
+              : 'Provide conversationId (required for status, reset, and set_overrides; use action "list" to inspect bindings).'});
+          }
           if (err.message !== 'write_consent_required') return error(-32602, err.message);
           return reply({isError:true,content:[{type:'text',text:JSON.stringify({status:err.message})}]});
         }
@@ -192,7 +255,8 @@ export function serve(input = process.stdin, output = process.stdout, ask = dele
             const started = jobs.start(provider,args.mode ?? 'ask',timeoutMs,
               signal => ask({...args,timeoutMs},signal,{waitForLock:runAsync},provider),key,JSON.stringify([params.name,Object.keys(args).sort().map(k=>[k,args[k]])]));
             const accepted = 'accepted' in started;
-            const projectDashboard = accepted && args.projectDir ? ensureDashboard().catch(() => undefined) : undefined;
+            const dashMode = accepted && args.projectDir && !dashboardOffered ? resolveAutoDashboard() : 'off';
+            const projectDashboard = accepted && args.projectDir && dashMode !== 'off' ? ensureDashboard().catch(() => undefined) : undefined;
             let result: any = started;
             if (accepted) {
               const {accepted: _, ...receipt} = started;
@@ -201,11 +265,11 @@ export function serve(input = process.stdin, output = process.stdout, ask = dele
             if (!runAsync && started.status === 'running') result = await jobs.handle({action:'join',jobId:started.jobId},provider,controller.signal);
             if (!runAsync && result.status === 'done') result = {...result.result,jobId:result.jobId};
             if (result.status === 'running') result = runningReceipt(result);
-            if (projectDashboard && !dashboardOffered && (result.status === 'running' || result.status === 'ok')) {
+            if (projectDashboard && !dashboardOffered && !controller.signal.aborted && (result.status === 'running' || result.status === 'ok')) {
               const handle = await projectDashboard;
-              if (handle && !closed && !dashboardOffered) {
+              if (handle && !closed && !dashboardOffered && !controller.signal.aborted) {
                 dashboardOffered = true;
-                result = {...result,dashboard:{url:handle.issueLaunchUrl()}};
+                result = {...result,dashboard:{url:handle.issueLaunchUrl(),mode:dashMode}};
               }
             }
             return reply({isError:!['running','done','ok'].includes(result.status),content:[{type:'text',text:JSON.stringify(result)}]});
@@ -232,6 +296,12 @@ export function serve(input = process.stdin, output = process.stdout, ask = dele
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   const args = process.argv.slice(2);
-  if (args.length > 1 || (args.length && args[0] !== '--client=codex')) throw Error('invalid_client');
-  serve(process.stdin,process.stdout,delegate,session,args.length ? 'codex' : 'antigravity');
+  let client: 'codex' | 'antigravity' = 'antigravity';
+  let readOnly = false;
+  for (const arg of args) {
+    if (arg === '--client=codex') client = 'codex';
+    else if (arg === '--read-only') readOnly = true;
+    else throw Error('invalid_client');
+  }
+  serve(process.stdin,process.stdout,delegate,session,client,undefined,{readOnly});
 }

@@ -256,7 +256,7 @@
       font-family: var(--font-mono);
     }
     .checkbox-row { display: flex; align-items: center; gap: 8px; font-weight: 600; }
-    .checkbox-row input { margin: 0; width: 16px; height: 16px; accent-color: var(--accent); }
+    .checkbox-row input { margin: 0; padding: 0; width: 16px; height: 16px; accent-color: var(--accent); }
     .form-actions { display: flex; flex-direction: row; flex-wrap: wrap; gap: 10px; padding-top: 6px; }
     .app-server-help {
       padding: 12px 14px;
@@ -336,6 +336,8 @@
     .split-controls input { flex: 1; }
     .session-scroll { overflow-y: auto; flex: 1 1 0; min-height: 0; padding: 8px; overscroll-behavior: contain; }
     .session-item {
+      position: relative;
+      overflow: hidden;
       width: 100%;
       text-align: left;
       background: transparent;
@@ -352,12 +354,114 @@
     .session-item + .session-item { margin-top: 4px; }
     .session-item:hover { background: var(--bg-surface); }
     .session-item[aria-pressed="true"] { background: var(--bg-subtle); border-color: var(--border-strong); box-shadow: inset 2px 0 0 var(--accent); }
+    .session-item.is-running {
+      background: rgba(122, 179, 255, 0.06);
+      border-color: rgba(122, 179, 255, 0.28);
+      box-shadow: inset 3px 0 0 var(--accent);
+    }
+    .session-item.is-running[aria-pressed="true"] {
+      background: var(--bg-subtle);
+      border-color: rgba(122, 179, 255, 0.48);
+      box-shadow: inset 3px 0 0 var(--accent);
+    }
+    .session-item.is-running::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+      width: 45%;
+      background: linear-gradient(90deg, transparent, rgba(122, 179, 255, 0.14), transparent);
+      animation: run-sweep 2.4s ease-in-out infinite;
+      pointer-events: none;
+    }
     .session-item:focus-visible { outline-offset: -2px; }
     .session-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
     .session-preview { font-size: 13px; color: var(--ink); overflow: hidden; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
     .session-time, .session-path { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .setting-tag { font-family: var(--font-mono); font-size: 11px; overflow-wrap: anywhere; min-width: 0; }
     .setting-tag.effort { color: var(--accent); }
+
+    .tx-running-bar {
+      padding: 6px 12px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(122, 179, 255, 0.08);
+      color: var(--accent);
+      font-size: 12px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex: 0 0 auto;
+    }
+    .run-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(122, 179, 255, 0.16);
+      color: var(--accent);
+      font-size: 11.5px;
+      font-weight: 600;
+      line-height: 1.35;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+      flex: none;
+    }
+    .run-pulse-dot {
+      position: relative;
+      display: inline-block;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--accent);
+      flex: none;
+    }
+    .run-pulse-dot::before {
+      content: '';
+      position: absolute;
+      inset: 0;
+      border-radius: 50%;
+      background: var(--accent);
+      animation: run-pulse-ring 1.6s cubic-bezier(0.2, 0.7, 0.2, 1) infinite;
+    }
+    .run-dots {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      flex: none;
+    }
+    .run-dots i {
+      display: block;
+      width: 4.5px;
+      height: 4.5px;
+      border-radius: 50%;
+      background: var(--accent);
+      animation: run-dot-bounce 1.2s ease-in-out infinite;
+    }
+    .run-dots i:nth-child(2) { animation-delay: 0.16s; }
+    .run-dots i:nth-child(3) { animation-delay: 0.32s; }
+    .msg.assistant.msg-running {
+      border-color: rgba(122, 179, 255, 0.36);
+      background: rgba(122, 179, 255, 0.05);
+    }
+    .msg-running-title { color: var(--accent); font-weight: 600; }
+
+    @keyframes run-sweep {
+      0% { transform: translateX(-120%) skewX(-18deg); }
+      100% { transform: translateX(260%) skewX(-18deg); }
+    }
+    @keyframes run-pulse-ring {
+      0% { transform: scale(0.85); opacity: 0.85; }
+      75%, 100% { transform: scale(2.35); opacity: 0; }
+    }
+    @keyframes run-meter-shimmer {
+      0% { transform: translateX(-100%); }
+      100% { transform: translateX(260%); }
+    }
+    @keyframes run-dot-bounce {
+      0%, 80%, 100% { transform: translateY(0); opacity: 0.35; }
+      40% { transform: translateY(-3px); opacity: 1; }
+    }
 
     .split-detail { position: relative; display: flex; flex-direction: column; min-height: 0; height: 100%; overflow: hidden; }
     .detail-head {
@@ -412,6 +516,15 @@
       pointer-events: none;
     }
     .usage-fill { display: flex; height: 100%; }
+    .usage-shimmer {
+      position: absolute;
+      inset-block: 0;
+      left: 0;
+      width: 38%;
+      background: linear-gradient(90deg, transparent, rgba(122, 179, 255, 0.92), transparent);
+      animation: run-meter-shimmer 1.7s ease-in-out infinite;
+      pointer-events: none;
+    }
     .usage-segment { flex-basis: 0; background: var(--usage-color); }
     .usage-input { --usage-color: #6aa6ff; }
     .usage-cache { --usage-color: #4cd394; }
@@ -548,14 +661,27 @@
       .messages-scroll { padding-inline: 8px; }
       .msg { padding-inline: 8px; }
     }
+    @media (prefers-reduced-motion: reduce) {
+      .session-item.is-running::after,
+      .run-pulse-dot::before,
+      .usage-shimmer,
+      .run-dots i {
+        animation: none;
+      }
+      .session-item.is-running::after,
+      .usage-shimmer { display: none; }
+      .run-pulse-dot::before { opacity: 0.3; transform: scale(1.5); }
+    }
     @media (forced-colors: active) {
       :root { scrollbar-color: auto; }
       :focus-visible { outline-color: Highlight; }
-      .settings-nav button[aria-current="page"], .session-item[aria-pressed="true"], .detail-toggles label:has(:checked) {
+      .settings-nav button[aria-current="page"], .session-item[aria-pressed="true"], .session-item.is-running, .detail-toggles label:has(:checked) {
         box-shadow: none;
         outline: 1px solid Highlight;
         outline-offset: -1px;
       }
+      .run-badge { border: 1px solid Highlight; }
+      .run-pulse-dot, .run-dots i { background: Highlight; }
       .brand-badge, .brand-agy .brand-label { background: ButtonFace; color: ButtonText; }
       .brand-badge { border-color: ButtonText; }
       .brand-badge .brand-mark { background: none; border: 1px solid ButtonText; }
@@ -666,28 +792,43 @@
                   <ul class="muted">
                     <li>普通双向委派可用 <code>auto</code>。隔离检查失败时会在提交前回退到 <code>exec</code>。<code>fork</code> 和 <code>maxCommands</code> 需要 <code>app-server</code>。</li>
                     <li>缺少 <code>--ignore-user-config</code> 或 <code>--ignore-rules</code> 的版本要求对应的配置和规则层干净。即使使用独立目录，项目里的 <code>.codex/rules</code> 或 <code>.agents/rules</code> 仍可能触发拒绝。</li>
-                    <li>Windows 写入还要求该独立目录的 Codex 沙箱已就绪。登录成功只确认账号。沙箱未就绪时会在任务提交前返回错误。</li>
-                    <li>独立目录需要单独登录 ChatGPT。已有会话按原绑定续聊。在独立目录开启另一项任务时可用新的 <code>conversationId</code>。</li>
+                    <li>Windows 写入要求该独立目录的 Codex 沙箱就绪。下方按钮会检查沙箱并按需初始化。</li>
+                    <li>独立目录使用单独的登录状态。已有会话按原绑定续聊。在独立目录开启另一项任务时可用新的 <code>conversationId</code>。</li>
                   </ul>
                   <div class="form-actions">
-                    <button type="button" class="btn" id="btn-setup-app-server" aria-describedby="app-server-setup-hint">配置独立目录并登录</button>
+                    <button type="button" class="btn" id="btn-setup-app-server" aria-describedby="app-server-setup-hint">配置 app-server 独立目录</button>
                   </div>
-                  <p class="hint" id="app-server-setup-hint">使用已保存的设置，按需打开官方登录，确认登录后才保存目录。终端也可运行 <code>node setup.mjs app-server</code>。</p>
+                  <p class="hint" id="app-server-setup-hint">使用已保存的登录方式。确认登录后，Windows 会按需初始化提权沙箱，期间可能出现系统授权提示。检查通过后保存目录。终端也可运行 <code>node setup.mjs app-server</code>。</p>
                   <p class="hint" id="app-server-setup-status" role="status" aria-live="polite"></p>
                 </section>
                 <div class="field">
                   <label for="cfg-codex">codex.exe 路径（可选）</label>
-                  <span class="hint" id="hint-codex">留空时自动从 PATH 或本机安装目录发现最新版本。</span>
-                  <input id="cfg-codex" name="codex" type="text" placeholder="留空自动发现" aria-describedby="hint-codex">
+                  <span class="hint" id="hint-codex">请在 <code>config.local.json</code> 中修改。留空时自动从 PATH 或本机安装目录发现。</span>
+                  <input id="cfg-codex" name="codex" type="text" placeholder="留空自动发现" aria-describedby="hint-codex" readonly>
                 </div>
                 <div class="field">
                   <label for="cfg-agy">agy.exe 路径（可选）</label>
-                  <span class="hint" id="hint-agy">留空时自动从默认用户安装目录或 PATH 发现。</span>
-                  <input id="cfg-agy" name="agy" type="text" placeholder="留空自动发现" aria-describedby="hint-agy">
+                  <span class="hint" id="hint-agy">请在 <code>config.local.json</code> 中修改。留空时自动从默认用户安装目录或 PATH 发现。</span>
+                  <input id="cfg-agy" name="agy" type="text" placeholder="留空自动发现" aria-describedby="hint-agy" readonly>
+                </div>
+                <div class="field">
+                  <label for="cfg-agy-adapter">Antigravity Adapter 模式</label>
+                  <select id="cfg-agy-adapter" name="agyAdapter">
+                    <option value="auto">auto（自动选择）</option>
+                    <option value="print">print（非交互 CLI）</option>
+                    <option value="acp">acp（常驻协议）</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="cfg-codex-auth-mode">Codex 登录方式</label>
+                  <select id="cfg-codex-auth-mode" name="codexAuthMode">
+                    <option value="chatgpt">仅限 ChatGPT</option>
+                    <option value="any">允许任意登录方式</option>
+                  </select>
                 </div>
                 <div class="field">
                   <label for="cfg-default-model">Codex 默认模型（可选）</label>
-                  <span class="hint" id="hint-dmodel">留空沿用 Codex 默认模型。</span>
+                  <!-- <span class="hint" id="hint-dmodel">留空沿用 Codex 默认模型。</span> -->
                   <select id="cfg-default-model" name="defaultModel" aria-describedby="hint-dmodel" data-error="err-dmodel">
                     <option value="">自动（跟随 CLI 默认）</option>
                   </select>
@@ -695,7 +836,7 @@
                 </div>
                 <div class="field">
                   <label for="cfg-default-effort">Codex 默认推理强度（可选）</label>
-                  <span class="hint" id="hint-deffort">如 low / medium / high，留空沿用默认。</span>
+                  <!-- <span class="hint" id="hint-deffort">如 low / medium / high，留空沿用默认。</span> -->
                   <select id="cfg-default-effort" name="defaultEffort" aria-describedby="hint-deffort" data-error="err-deffort">
                     <option value="">自动（跟随 CLI 默认）</option>
                   </select>
@@ -703,19 +844,11 @@
                 </div>
                 <div class="field">
                   <label for="cfg-agy-model">Antigravity 默认模型（可选）</label>
-                  <span class="hint" id="hint-amodel">用于 Codex 委派 Antigravity（ask_agy），留空沿用默认。</span>
+                  <!-- <span class="hint" id="hint-amodel">模型 ID 已包含推理强度，如 <code>gemini-4-neon-high</code>。留空沿用 CLI 默认。</span> -->
                   <select id="cfg-agy-model" name="agyModel" aria-describedby="hint-amodel" data-error="err-amodel">
                     <option value="">自动（跟随 CLI 默认）</option>
                   </select>
                   <div id="err-amodel" class="error-msg">模型名称格式不正确。</div>
-                </div>
-                <div class="field">
-                  <label for="cfg-agy-effort">Antigravity 默认强度（可选）</label>
-                  <span class="hint" id="hint-aeffort">如 low / medium / high，留空沿用默认。</span>
-                  <select id="cfg-agy-effort" name="agyEffort" aria-describedby="hint-aeffort" data-error="err-aeffort">
-                    <option value="">自动（跟随 CLI 默认）</option>
-                  </select>
-                  <div id="err-aeffort" class="error-msg">请填写小写字母或留空。</div>
                 </div>
                 <div class="field">
                   <label for="cfg-project-instructions">项目规范文档策略</label>
@@ -724,9 +857,21 @@
                     <option value="off">off（关闭自动提示）</option>
                   </select>
                 </div>
+                <div class="field">
+                  <label for="cfg-auto-open-dashboard">委派时打开控制面板</label>
+                  <select id="cfg-auto-open-dashboard" name="autoOpenDashboard">
+                    <option value="link">提供链接</option>
+                    <option value="off">关闭</option>
+                    <option value="browser">在浏览器中打开</option>
+                  </select>
+                </div>
+                <div class="field full">
+                  <label class="checkbox-row"><input id="cfg-allow-host-transcript-scan" name="allowHostTranscriptScan" type="checkbox">允许扫描宿主会话记录</label>
+                </div>
                 <div class="field full form-actions">
                   <button type="submit" class="btn primary">保存配置</button>
                   <button type="button" class="btn" id="btn-reload-config">恢复已保存值</button>
+                  <button type="button" class="btn" id="btn-apply-recommended">填入推荐模型</button>
                   <button type="button" class="btn" id="btn-refresh-models">刷新模型列表</button>
                 </div>
               </div>
@@ -768,7 +913,7 @@
         <div class="view-head">
           <div>
             <h2>会话绑定管理</h2>
-            <p>查看原始会话或重置项目绑定。</p>
+            <p>查看原始会话或重置当前对话绑定。</p>
           </div>
           <div class="head-actions">
             <button type="button" class="btn" id="btn-refresh-bindings">刷新列表</button>
@@ -796,6 +941,7 @@
                 <input id="tx-search" type="search" placeholder="搜索项目、ID 或任务…" aria-label="搜索会话">
               </div>
             </div>
+            <div class="tx-running-bar" id="tx-running-bar" role="status" aria-live="polite" hidden></div>
             <div class="session-scroll" id="tx-list">
               <div class="empty">正在加载会话…</div>
             </div>
@@ -806,6 +952,7 @@
                 <div class="detail-heading">
                   <div id="tx-direction" hidden></div>
                   <h3 id="tx-title">请选择会话</h3>
+                  <span class="run-badge" id="tx-running-badge" role="status" hidden></span>
                 </div>
                 <div class="detail-location" id="tx-location" hidden>
                   <button type="button" class="btn small mono" id="tx-subtitle" title="复制会话 ID"><span class="detail-session-id"></span></button>
@@ -860,6 +1007,14 @@
 
   <script>
     (() => {
+      const tokenMeta = document.querySelector('meta[name="bridge-token"]');
+      let apiToken = tokenMeta?.content ?? '';
+      tokenMeta?.remove();
+      try {
+        if (apiToken) sessionStorage.setItem('bridge-token', apiToken);
+        else apiToken = sessionStorage.getItem('bridge-token') ?? '';
+      } catch { /* Keep the API token in memory when storage is disabled. */ }
+
       const views = ['transcripts', 'doctor', 'config', 'bindings', 'logs'];
       let activeSession = null;
       let toastTimer;
@@ -870,7 +1025,12 @@
       function showDisconnected() {
         if (!connectionNotice.hidden) return;
         const settingsMenu = document.getElementById('settings-menu');
-        if (settingsMenu.matches(':popover-open')) settingsMenu.hidePopover();
+        if (typeof settingsMenu.hidePopover === 'function') {
+          if (settingsMenu.matches(':popover-open')) settingsMenu.hidePopover();
+        } else {
+          settingsMenu.hidden = true;
+          document.getElementById('btn-settings-menu')?.setAttribute('aria-expanded', 'false');
+        }
         document.getElementById('confirm-dialog').close();
         document.getElementById('toast').hidden = true;
         dashboardShell.hidden = true;
@@ -898,9 +1058,6 @@
       document.addEventListener('visibilitychange', checkConnection);
       window.addEventListener('focus', checkConnection);
       window.addEventListener('pageshow', event => { if (event.persisted) void checkConnection(); });
-      if ('serviceWorker' in navigator && location.pathname.endsWith('/local-agent-bridge/')) {
-        navigator.serviceWorker.register('offline-worker.js').catch(() => {});
-      }
 
       function toast(msg) {
         const el = document.getElementById('toast');
@@ -912,9 +1069,10 @@
 
       async function api(url, opts = {}) {
         const res = await fetch(url, {
-          credentials: 'same-origin',
-          headers: {'Content-Type': 'application/json', ...(opts.headers || {})},
-          ...opts
+          ...opts,
+          mode: 'same-origin',
+          credentials: 'omit',
+          headers: {'Content-Type': 'application/json', ...opts.headers, 'X-Bridge-Token': apiToken}
         }).catch(error => {
           if (error instanceof TypeError) showDisconnected();
           throw error;
@@ -989,11 +1147,11 @@
       }
 
       function fmtKb(n) {
-        if (n === 0) return '0kb';
+        if (n === 0) return '0k';
         const kb = n / 1000;
-        if (kb >= 100 && Math.abs(kb - Math.round(kb)) < 0.05) return Math.round(kb) + 'kb';
-        if (kb > 0 && kb < 0.1) return kb.toFixed(2) + 'kb';
-        return (Math.round(kb * 10) / 10) + 'kb';
+        if (kb >= 100 && Math.abs(kb - Math.round(kb)) < 0.05) return Math.round(kb) + 'k';
+        if (kb > 0 && kb < 0.1) return kb.toFixed(2) + 'k';
+        return (Math.round(kb * 10) / 10) + 'k';
       }
 
       function fmtPct(pct, tokens) {
@@ -1140,12 +1298,21 @@
       const releaseStatus = document.getElementById('release-status');
       const releaseLink = document.getElementById('release-link');
       const releaseManagedHelp = document.getElementById('release-managed-help');
+      const releaseCommand = document.getElementById('release-command');
       const copyUpdateButton = document.getElementById('btn-copy-update');
+
+      function formatUpgradeCommand(nodeExe) {
+        const runner = typeof nodeExe === 'string' && nodeExe.trim()
+          ? `& '${nodeExe.replaceAll("'", "''")}'`
+          : 'node';
+        return `${runner} --experimental-strip-types "$env:LOCALAPPDATA\\LocalAgentBridge\\install\\launcher.mjs" setup update --apply`;
+      }
 
       async function loadBridgeVersion() {
         try {
           const release = await api('/api/version');
           bridgeVersion.textContent = 'v' + release.current;
+          if (release.nodeExe) releaseCommand.textContent = formatUpgradeCommand(release.nodeExe);
         } catch {
           if (bridgeVersion.textContent === '…') bridgeVersion.textContent = '读取失败';
         }
@@ -1159,6 +1326,7 @@
         try {
           const release = await api('/api/version/check', {method: 'POST'});
           bridgeVersion.textContent = 'v' + release.current;
+          if (release.nodeExe) releaseCommand.textContent = formatUpgradeCommand(release.nodeExe);
           if (release.updateAvailable) {
             releaseStatus.textContent = '发现新版本 v' + release.latest;
             releaseLink.href = release.releaseUrl;
@@ -1173,9 +1341,21 @@
           checkUpdateButton.disabled = false;
         }
       });
-      copyUpdateButton.addEventListener('click', () => copyText(document.getElementById('release-command').textContent));
+      copyUpdateButton.addEventListener('click', () => copyText(releaseCommand.textContent));
 
       // Doctor view
+      function versionChangeBanner(alerts, text) {
+        const button = el('button', {type: 'button', class: 'btn', text: '知道了', onclick: async () => {
+          button.disabled = true;
+          try {
+            await api('/api/doctor/ack-version-change', {method: 'POST'});
+            alerts.querySelectorAll('[data-version-change]').forEach(banner => banner.remove());
+          } catch (err) { toast('清除版本提醒失败：' + err.message); }
+          finally { button.disabled = false; }
+        }});
+        return el('div', {class: 'banner warn', 'data-version-change': ''}, el('span', {text}), button);
+      }
+
       async function loadDoctor(refresh = false) {
         const rows = document.getElementById('doctor-rows');
         const alerts = document.getElementById('doctor-alerts');
@@ -1186,17 +1366,30 @@
           alerts.replaceChildren();
           if (data.codex?.compat?.versionChanged) {
             const c = data.codex.compat.versionChanged;
-            alerts.append(el('div', {class: 'banner warn'},
-              el('span', {text: `检测到 Codex CLI 已更新：${c.from} → ${c.to}，已完成自动能力自检（状态：${data.codex.compat.status}）。`})));
+            alerts.append(versionChangeBanner(alerts, `检测到 Codex CLI 已更新：${c.from} → ${c.to}，已完成自动能力自检（状态：${data.codex.compat.status}）。`));
           }
           if (data.agy?.compat?.versionChanged) {
             const c = data.agy.compat.versionChanged;
-            alerts.append(el('div', {class: 'banner warn'},
-              el('span', {text: `检测到 Antigravity CLI 已更新：${c.from} → ${c.to}，已自动完成参数契约自检（状态：${data.agy.compat.status}）。`})));
+            alerts.append(versionChangeBanner(alerts, `检测到 Antigravity CLI 已更新：${c.from} → ${c.to}，已自动完成参数契约自检（状态：${data.agy.compat.status}）。`));
           }
           if (data.lock?.status === 'stale') {
             alerts.append(el('div', {class: 'banner warn'},
               el('span', {text: `检测到残留死锁（已退出 PID ${data.lock.pid}），可点击右上角清理。`})));
+          }
+          const nodeReasonLabels = {
+            node_symlink: '指向软链接/版本管理器目录，切换 Node 版本后会失效',
+            unstable_node_path: '未使用绝对路径',
+            node_missing: 'Node 可执行文件不存在',
+            node_too_old: 'Node 版本低于 22.14.0',
+            missing_node_command: '缺少 Node 启动命令'
+          };
+          const nodeWarnings = [
+            data.plugin?.reason ? `Antigravity Plugin（${nodeReasonLabels[data.plugin.reason] || data.plugin.reason}）` : '',
+            data.codexMcp?.reason ? `Codex MCP（${nodeReasonLabels[data.codexMcp.reason] || data.codexMcp.reason}）` : ''
+          ].filter(Boolean);
+          if (nodeWarnings.length) {
+            alerts.append(el('div', {class: 'banner warn'},
+              el('span', {text: `检测到不稳定或失效的 Node 启动路径：${nodeWarnings.join('；')}。请重新运行 setup init 固化当前 Node 22+ 真实路径并重启宿主。`})));
           }
           const items = [
             ['Node.js', data.node.ok ? badge('正常', 'ok') : badge('版本过低', 'err'), `${data.node.version}（要求 ${data.node.required}） · ${data.node.exe}`],
@@ -1211,10 +1404,10 @@
               data.git.found ? badge('可用', 'ok') : badge('可选未装', ''),
               data.git.found ? `${data.git.version || 'found'} · 仅用于 Git 仓库续聊增量变化摘要 · ${data.git.exe}` : '可选功能：仅用于 Git 仓库续聊增量变化与直写改动清单，未安装不影响正常使用'],
             ['Antigravity Plugin',
-              data.plugin.status === 'installed' ? badge('已安装', 'ok') : badge(data.plugin.status, 'warn'),
-              data.plugin.dir],
+              data.plugin.status === 'installed' ? badge('已安装', 'ok') : badge(data.plugin.reason || data.plugin.status, 'warn'),
+              [data.plugin.dir, data.plugin.command].filter(Boolean).join(' · ')],
             ['Codex MCP 注册',
-              data.codexMcp.registered && data.codexMcp.status === 'configured' ? badge('已注册', 'ok') : badge(data.codexMcp.status, 'warn'),
+              data.codexMcp.registered && data.codexMcp.status === 'configured' ? badge('已注册', 'ok') : badge(data.codexMcp.reason || data.codexMcp.status, 'warn'),
               data.codexMcp.command || '运行 node setup.mjs init 可自动注册'],
             ['并发状态锁',
               data.lock.status === 'free' ? badge('空闲', 'ok') : data.lock.status === 'live' ? badge('运行中', 'warn') : badge(data.lock.status, 'err'),
@@ -1241,7 +1434,7 @@
       const appServerFields = {
         adapter: document.getElementById('cfg-adapter'),
         appServerHome: document.getElementById('cfg-app-home'),
-        codex: document.getElementById('cfg-codex')
+        codexAuthMode: document.getElementById('cfg-codex-auth-mode')
       };
       const configForm = document.getElementById('config-form');
       const configSubmit = configForm.querySelector('button[type="submit"]');
@@ -1249,43 +1442,52 @@
       const modelFields = {
         defaultModel: document.getElementById('cfg-default-model'),
         defaultEffort: document.getElementById('cfg-default-effort'),
-        agyModel: document.getElementById('cfg-agy-model'),
-        agyEffort: document.getElementById('cfg-agy-effort')
+        agyModel: document.getElementById('cfg-agy-model')
       };
       let modelCatalogs = {};
       let configLoading = false;
 
       function rememberAppServerFields(cfg) {
+        const defaults = {adapter: 'auto', appServerHome: '', codexAuthMode: 'chatgpt'};
         for (const [name,field] of Object.entries(appServerFields)) {
-          field.dataset.savedValue = cfg[name] || (name === 'adapter' ? 'auto' : '');
+          field.dataset.savedValue = cfg[name] || defaults[name];
         }
       }
 
-      function fillConfigSelect(field, options, selected = '') {
-        const choices = new Map(options.map(({id, label}) => [id, label && label !== id ? `${label} (${id})` : id]));
+      function fillConfigSelect(field, options, selected = '', recommended = '', emptyLabel = '自动（跟随 CLI 默认）') {
+        const choices = new Map(options.map(({id, label}) => {
+          const base = label && label !== id ? `${label} (${id})` : id;
+          return [id, recommended && id === recommended ? `${base}（推荐）` : base];
+        }));
         if (selected && !choices.has(selected)) choices.set(selected, selected);
-        field.replaceChildren(el('option', {value: '', text: '自动（跟随 CLI 默认）'}),
+        field.replaceChildren(el('option', {value: '', text: emptyLabel}),
           ...Array.from(choices, ([value, text]) => el('option', {value, text})));
         field.value = selected;
       }
 
-      function codexEfforts() {
+      function codexEfforts(modelId = modelFields.defaultModel.value) {
         const catalog = modelCatalogs.codex;
-        const model = catalog?.models?.find(item => item.id === modelFields.defaultModel.value);
+        const model = catalog?.models?.find(item => item.id === modelId);
         return model?.efforts?.length ? model.efforts : catalog?.efforts ?? [];
       }
 
-      function fillEffortSelect(field, efforts, selected) {
-        fillConfigSelect(field, efforts.map(id => ({id})), selected);
+      function fillEffortSelect(field, efforts, selected, recommended = '', emptyLabel = '自动（跟随 CLI 默认）') {
+        fillConfigSelect(field, efforts.map(id => ({id})), selected, recommended, emptyLabel);
       }
 
       function renderModelOptions(values, recommendDefaults = false) {
         const codex = modelCatalogs.codex;
         const agy = modelCatalogs.agy;
-        fillConfigSelect(modelFields.defaultModel, codex?.models ?? [], values.defaultModel || (recommendDefaults ? codex?.recommendedModel : ''));
-        fillConfigSelect(modelFields.agyModel, agy?.models ?? [], values.agyModel || (recommendDefaults ? agy?.recommendedModel : ''));
-        fillEffortSelect(modelFields.defaultEffort, codexEfforts(), values.defaultEffort || (recommendDefaults ? codex?.recommendedEffort : ''));
-        fillEffortSelect(modelFields.agyEffort, agy?.efforts ?? [], values.agyEffort || (recommendDefaults ? agy?.recommendedEffort : ''));
+        fillConfigSelect(modelFields.defaultModel, codex?.models ?? [], values.defaultModel || (recommendDefaults ? codex?.recommendedModel : ''), codex?.recommendedModel);
+        fillConfigSelect(modelFields.agyModel, agy?.models ?? [], values.agyModel || (recommendDefaults ? agy?.recommendedModel : ''), agy?.recommendedModel);
+        fillEffortSelect(modelFields.defaultEffort, codexEfforts(), values.defaultEffort || (recommendDefaults ? codex?.recommendedEffort : ''), codex?.recommendedEffort);
+      }
+
+      async function ensureModelCatalogs() {
+        if (modelCatalogs.codex && modelCatalogs.agy) return modelCatalogs;
+        const catalogs = await api('/api/models').catch(() => null);
+        if (catalogs) modelCatalogs = catalogs;
+        return modelCatalogs;
       }
 
       async function loadConfig() {
@@ -1303,7 +1505,11 @@
           document.getElementById('cfg-app-home').value = cfg.appServerHome || '';
           document.getElementById('cfg-codex').value = cfg.codex || '';
           document.getElementById('cfg-agy').value = cfg.agy || '';
-          renderModelOptions(cfg, true);
+          document.getElementById('cfg-agy-adapter').value = cfg.agyAdapter ?? 'auto';
+          document.getElementById('cfg-auto-open-dashboard').value = cfg.autoOpenDashboard ?? 'link';
+          document.getElementById('cfg-codex-auth-mode').value = cfg.codexAuthMode ?? 'chatgpt';
+          document.getElementById('cfg-allow-host-transcript-scan').checked = cfg.allowHostTranscriptScan ?? false;
+          renderModelOptions(cfg, false);
           document.getElementById('cfg-project-instructions').value = cfg.projectInstructions ?? 'paths';
           if (!catalogs) toast('读取模型列表失败，可刷新重试。');
           else if (restored) toast('已恢复为已保存配置');
@@ -1320,12 +1526,17 @@
         } catch (err) { toast('刷新模型列表失败：' + err.message); }
         finally { refreshModelsButton.disabled = configLoading; }
       });
+      document.getElementById('btn-apply-recommended').addEventListener('click', async () => {
+        await ensureModelCatalogs();
+        renderModelOptions({}, true);
+        toast('已填入推荐模型和 Codex 推理强度，请点击「保存配置」生效');
+      });
       modelFields.defaultModel.addEventListener('change', () => {
         const efforts = codexEfforts();
         const current = modelFields.defaultEffort.value;
         const recommended = modelCatalogs.codex?.recommendedEffort;
         const selected = !current || efforts.includes(current) ? current : efforts.includes(recommended) ? recommended : '';
-        fillEffortSelect(modelFields.defaultEffort, efforts, selected);
+        fillEffortSelect(modelFields.defaultEffort, efforts, selected, recommended);
       });
       document.getElementById('btn-reload-config').addEventListener('click', () => loadGlobalConfig(true));
       configForm.addEventListener('submit', async e => {
@@ -1344,12 +1555,14 @@
         const payload = {
           adapter: document.getElementById('cfg-adapter').value,
           appServerHome: document.getElementById('cfg-app-home').value.trim(),
-          codex: document.getElementById('cfg-codex').value.trim(),
-          agy: document.getElementById('cfg-agy').value.trim(),
+          agyAdapter: document.getElementById('cfg-agy-adapter').value,
+          autoOpenDashboard: document.getElementById('cfg-auto-open-dashboard').value,
+          codexAuthMode: document.getElementById('cfg-codex-auth-mode').value,
+          allowHostTranscriptScan: document.getElementById('cfg-allow-host-transcript-scan').checked,
           defaultModel: modelFields.defaultModel.value.trim() || null,
           defaultEffort: modelFields.defaultEffort.value.trim() || null,
           agyModel: modelFields.agyModel.value.trim() || null,
-          agyEffort: modelFields.agyEffort.value.trim() || null,
+          agyEffort: null,
           projectInstructions: document.getElementById('cfg-project-instructions').value
         };
         try {
@@ -1363,11 +1576,11 @@
       const appServerStatus = document.getElementById('app-server-setup-status');
       appServerButton.addEventListener('click', async () => {
         if (Object.values(appServerFields).some(field => field.value.trim() !== field.dataset.savedValue)) {
-          appServerStatus.textContent = '请先保存修改后的 Codex 适配器、程序路径或独立目录。';
+          appServerStatus.textContent = '请先保存修改后的 Codex 适配器、独立目录或登录方式。';
           return;
         }
         appServerButton.disabled = true;
-        appServerStatus.textContent = '正在检查登录状态。若浏览器打开登录页，请完成 ChatGPT 授权。';
+        appServerStatus.textContent = '正在检查登录和沙箱状态。若出现浏览器登录页或 Windows 沙箱授权提示，请按提示操作。';
         try {
           const saved = await api('/api/config/app-server', {method: 'POST'});
           for (const name of ['adapter','appServerHome']) {
@@ -1375,7 +1588,7 @@
             if (field.value.trim() === field.dataset.savedValue) field.value = saved[name];
             field.dataset.savedValue = saved[name];
           }
-          appServerStatus.textContent = '已确认 ChatGPT 登录并保存独立目录。已有会话按原绑定续聊。';
+          appServerStatus.textContent = '检查已通过并保存独立目录。已有会话按原绑定续聊。';
         } catch (err) {
           const messages = {
             invalid_app_server_home: '独立目录必须是项目外已存在的普通目录。可清空并保存该字段，再由面板创建。',
@@ -1384,6 +1597,8 @@
             app_server_setup_in_progress: '另一个面板正在配置 app-server，请等待其完成。',
             official_exe_required: '找不到 codex.exe。请检查安装或面板中已保存的程序路径。',
             chatgpt_login_required: '未确认 ChatGPT 登录。请重试，或在终端运行 node setup.mjs app-server。',
+            windows_sandbox_setup_failed: 'Windows 沙箱初始化失败、超时或已取消。重试时请按系统提示授权。',
+            windows_sandbox_readiness_unavailable: '无法确认 Windows 沙箱已就绪。请检查 Codex CLI 版本后重试。',
             timed_out: '登录等待超时。请重试，或在终端运行 node setup.mjs app-server。'
           };
           appServerStatus.textContent = messages[err.message] || '配置失败。请检查设置，或在终端运行 node setup.mjs app-server。';
@@ -1462,12 +1677,16 @@
               onclick: async () => {
                 const ok = await askConfirm('重置会话绑定', `将移除 ${prov} (${b.scope}) 在 ${b.projectRoot || '无项目'} 下的绑定，不影响原始 CLI 会话文件。`, '重置绑定');
                 if (!ok) return;
-                await api('/api/bindings/reset', {
-                  method: 'POST',
-                  body: JSON.stringify({provider: prov, conversationId: b.conversationId, projectDir: b.projectRoot || undefined, scope: b.scope})
-                });
-                toast('已重置绑定');
-                loadBindings();
+                try {
+                  await api('/api/bindings/reset', {
+                    method: 'POST',
+                    body: JSON.stringify({provider: prov, conversationId: b.conversationId, projectDir: b.projectRoot || undefined, scope: b.scope})
+                  });
+                  toast('已重置绑定');
+                  loadBindings();
+                } catch (err) {
+                  toast('重置绑定失败：' + err.message);
+                }
               }
             }));
             return el('tr', {},
@@ -1679,6 +1898,9 @@
       }
 
       // Transcripts view
+      const transcriptsView = document.getElementById('view-transcripts');
+      const runningBar = document.getElementById('tx-running-bar');
+      const runningBadge = document.getElementById('tx-running-badge');
       const listEl = document.getElementById('tx-list');
       const messagesScroll = document.getElementById('tx-messages');
       const thread = document.getElementById('tx-thread');
@@ -1692,9 +1914,88 @@
       const usageMeter = document.getElementById('tx-usage-meter');
       let listRequest = 0;
       let detailRequest = 0;
+      let pollTimer = null;
+      let hasRunningSessions = false;
+      let activeDetailRunning = false;
+      let lastRenderedThreadKey = '';
 
       function isActiveSession(provider, sessionId) {
         return activeSession?.provider === provider && activeSession.sessionId === sessionId;
+      }
+
+      function fmtElapsed(startedAt) {
+        const ms = Date.parse(startedAt);
+        const totalSec = Number.isFinite(ms) ? Math.max(0, Math.floor((Date.now() - ms) / 1000)) : 0;
+        const hrs = Math.floor(totalSec / 3600);
+        const mins = Math.floor((totalSec % 3600) / 60);
+        const secs = totalSec % 60;
+        const mm = String(mins).padStart(2, '0');
+        const ss = String(secs).padStart(2, '0');
+        return hrs > 0 ? `${hrs}:${mm}:${ss}` : `${mm}:${ss}`;
+      }
+
+      function runPulseDot() {
+        return el('span', {class: 'run-pulse-dot', 'aria-hidden': 'true'});
+      }
+
+      function runDots() {
+        return el('span', {class: 'run-dots', 'aria-hidden': 'true'}, el('i'), el('i'), el('i'));
+      }
+
+      function runElapsedSpan(startedAt, prefix = '') {
+        return el('span', {
+          class: 'run-elapsed',
+          'data-started-at': startedAt,
+          'data-prefix': prefix,
+          text: prefix + fmtElapsed(startedAt)
+        });
+      }
+
+      function runBadge(startedAt, prefix = '') {
+        return el('span', {class: 'run-badge', title: '子代理运行中'},
+          runPulseDot(),
+          runElapsedSpan(startedAt, prefix)
+        );
+      }
+
+      function renderRunningBubble(running, responder, initializing) {
+        const card = el('article', {class: 'msg assistant msg-running', role: 'status', 'aria-live': 'polite'});
+        const left = el('div', {class: 'msg-meta-left'},
+          runDots(),
+          el('span', {class: 'msg-running-title', text: `${agentName(responder.agent)} 正在执行…`}),
+          running.mode ? badge(running.mode) : null,
+          ...settingsTags(running.model || responder.model, running.effort || responder.effort)
+        );
+        const right = runElapsedSpan(running.startedAt, '已耗时 ');
+        card.append(
+          el('div', {class: 'msg-meta'}, left, right),
+          el('div', {class: 'muted', text: initializing
+            ? '正在初始化子代理会话 · 面板会自动同步最新消息'
+            : '子代理仍在处理中 · 面板会自动同步最新进度'})
+        );
+        return card;
+      }
+
+      function tickElapsed() {
+        if (document.hidden || transcriptsView.hidden) return;
+        for (const node of transcriptsView.querySelectorAll('.run-elapsed[data-started-at]')) {
+          const startedAt = node.getAttribute('data-started-at');
+          const prefix = node.getAttribute('data-prefix') || '';
+          if (startedAt) node.textContent = prefix + fmtElapsed(startedAt);
+        }
+      }
+
+      function scheduleTranscriptPoll() {
+        clearTimeout(pollTimer);
+        if (document.hidden || transcriptsView.hidden || dashboardShell.hidden) return;
+        const intervalMs = hasRunningSessions || activeDetailRunning ? 3000 : 8000;
+        pollTimer = setTimeout(() => {
+          if (document.hidden || transcriptsView.hidden || dashboardShell.hidden) return;
+          void loadTranscriptList({silent: true});
+          if (activeSession && (hasRunningSessions || activeDetailRunning)) {
+            void selectTranscript(activeSession.provider, activeSession.sessionId, {silent: true});
+          }
+        }, intervalMs);
       }
 
       function updateJumpButton() {
@@ -1706,11 +2007,12 @@
         updateJumpButton();
       }
 
-      function renderTranscriptUsage(usage) {
-        usagePanel.hidden = usageMeter.hidden = !usage;
+      function renderTranscriptUsage(usage, running) {
+        usagePanel.hidden = !usage;
+        usageMeter.hidden = !usage && !running;
         if (!usage) {
           usagePanel.replaceChildren();
-          usageMeter.replaceChildren();
+          usageMeter.replaceChildren(...(running ? [el('span', {class: 'usage-shimmer', 'aria-hidden': 'true'})] : []));
           return;
         }
         const {contextWindow, contextWindowEstimated, contextTokens, contextPercent, latest, total} = usage;
@@ -1742,10 +2044,19 @@
           items.push(el('span', {class: 'badge usage-pill', title: tokenTitle('累计', total.totalTokens), text: `累计 ${fmtKb(total.totalTokens)}`}));
         }
         usagePanel.replaceChildren(...items);
-        usageMeter.replaceChildren(fill);
+        usageMeter.replaceChildren(fill, ...(running ? [el('span', {class: 'usage-shimmer', 'aria-hidden': 'true'})] : []));
       }
 
-      async function loadTranscriptList() {
+      function renderDetailRunningBadge(running) {
+        runningBadge.hidden = !running;
+        if (!running) {
+          runningBadge.replaceChildren();
+          return;
+        }
+        runningBadge.replaceChildren(runPulseDot(), runElapsedSpan(running.startedAt, '运行中 · '));
+      }
+
+      async function loadTranscriptList({silent = false} = {}) {
         const request = ++listRequest;
         const provider = document.getElementById('tx-provider').value;
         const q = document.getElementById('tx-search').value.trim();
@@ -1753,16 +2064,30 @@
           const data = await api(`/api/transcripts?provider=${encodeURIComponent(provider)}&q=${encodeURIComponent(q)}`);
           if (request !== listRequest) return;
           const items = data.items || [];
+          const runningCount = Number.isInteger(data.runningCount)
+            ? data.runningCount
+            : items.filter(item => !!item.running).length;
+          const wasRunning = hasRunningSessions;
+          hasRunningSessions = runningCount > 0;
+          runningBar.hidden = !hasRunningSessions;
+          if (hasRunningSessions) {
+            runningBar.replaceChildren(runPulseDot(), el('span', {text: `${runningCount} 个子代理运行中`}));
+          } else {
+            runningBar.replaceChildren();
+          }
           if (!items.length) {
-            listEl.replaceChildren(el('div', {class: 'empty', text: '暂无匹配的 Bridge 委派子对话记录。'}));
+            listEl.replaceChildren(el('div', {class: 'empty', text: hasRunningSessions
+              ? '子代理正在启动新会话，稍后自动显示…'
+              : '暂无匹配的 Bridge 委派子对话记录。'}));
+            scheduleTranscriptPoll();
             return;
           }
           listEl.replaceChildren(...items.map(item => {
             const time = fmtTime(item.updatedAt);
-            const preview = item.preview || (!item.cwd ? item.sessionId : '');
+            const preview = item.preview || (item.running ? '正在执行任务…' : !item.cwd ? item.sessionId : '');
             return el('button', {
               type: 'button',
-              class: 'session-item',
+              class: 'session-item' + (item.running ? ' is-running' : ''),
               'data-provider': item.provider,
               'data-session-id': item.sessionId,
               'aria-pressed': isActiveSession(item.provider, item.sessionId),
@@ -1770,32 +2095,49 @@
             },
               el('span', {class: 'session-top'},
                 delegationBadges(item.provider === 'codex' ? 'agy' : 'codex', item.provider),
-                el('span', {class: 'session-time muted', title: time, text: time})
+                item.running
+                  ? runBadge(item.running.startedAt, '')
+                  : el('span', {class: 'session-time muted', title: time, text: time})
               ),
               preview ? el('span', {class: 'session-preview', text: preview}) : null,
               item.cwd ? el('span', {class: 'session-path muted mono', title: item.cwd, text: item.cwd}) : null
             );
           }));
-          if (!activeSession) selectTranscript(items[0].provider, items[0].sessionId);
+          if (!activeSession) {
+            selectTranscript(items[0].provider, items[0].sessionId);
+          } else if (silent) {
+            const current = items.find(item => isActiveSession(item.provider, item.sessionId));
+            const currentRunning = !!current?.running;
+            if (currentRunning !== activeDetailRunning || (wasRunning && !hasRunningSessions)) {
+              void selectTranscript(activeSession.provider, activeSession.sessionId, {silent: true});
+            }
+          }
+          scheduleTranscriptPoll();
         } catch (err) {
           if (request !== listRequest) return;
-          listEl.replaceChildren(el('div', {class: 'empty', text: '读取会话列表失败：' + err.message}));
+          if (!silent) listEl.replaceChildren(el('div', {class: 'empty', text: '读取会话列表失败：' + err.message}));
+          scheduleTranscriptPoll();
         }
       }
 
-      async function selectTranscript(provider, sessionId) {
+      async function selectTranscript(provider, sessionId, {silent = false} = {}) {
         const request = ++detailRequest;
-        if (!isActiveSession(provider, sessionId)) {
+        const switched = !isActiveSession(provider, sessionId);
+        if (switched) {
           direction.hidden = transcriptLocation.hidden = true;
+          renderDetailRunningBadge(null);
           renderTranscriptUsage();
           transcriptTitle.textContent = '正在加载会话…';
+          lastRenderedThreadKey = '';
         }
         activeSession = {provider, sessionId};
         for (const item of listEl.querySelectorAll('.session-item')) {
           item.setAttribute('aria-pressed', String(isActiveSession(item.dataset.provider, item.dataset.sessionId)));
         }
-        jumpLatest.hidden = true;
-        thread.replaceChildren(el('div', {class: 'empty', text: '正在读取消息…'}));
+        if (!silent) {
+          jumpLatest.hidden = true;
+          thread.replaceChildren(el('div', {class: 'empty', text: '正在读取消息…'}));
+        }
         const includeTools = document.getElementById('tx-show-tools').checked ? '1' : '0';
         const includeSystem = document.getElementById('tx-show-system').checked ? '1' : '0';
         try {
@@ -1811,23 +2153,50 @@
             model: detail.responder?.model || detail.model,
             effort: detail.responder?.effort || detail.effort
           };
+          const running = detail.running || null;
+          activeDetailRunning = !!running;
           direction.replaceChildren(delegationBadges(requester.agent, responder.agent));
-          transcriptTitle.textContent = `${detail.totalMessages} 条消息`;
+          transcriptTitle.textContent = detail.truncatedMessages
+            ? `仅显示最新 ${detail.messages.length} / ${detail.totalMessages} 条消息`
+            : `${detail.totalMessages} 条消息`;
+          renderDetailRunningBadge(running);
           subtitle.firstElementChild.textContent = detail.sessionId;
           subtitle.setAttribute('aria-label', '复制会话 ID ' + detail.sessionId);
           transcriptProject.title = transcriptProject.textContent = [detail.cwd, detail.truncatedFile ? '仅显示末尾 8 MB' : ''].filter(Boolean).join(' · ');
           direction.hidden = transcriptLocation.hidden = false;
-          renderTranscriptUsage(detail.usage);
-          const cards = detail.messages.map(message => renderMessageCard(message, requester, responder));
-          cards.at(-1)?.classList.add('msg-latest');
-          thread.replaceChildren(...(cards.length ? cards : [el('div', {class: 'empty', text: '当前筛选条件下没有消息。'})]));
-          requestAnimationFrame(() => { if (request === detailRequest) scrollToLatest(); });
+          renderTranscriptUsage(detail.usage, running);
+
+          const lastMsg = detail.messages.at(-1);
+          const threadKey = [
+            provider, sessionId, detail.updatedAt, detail.totalMessages, detail.messages.length,
+            lastMsg?.index ?? '', lastMsg?.text?.length ?? 0,
+            running?.startedAt ?? '', includeTools, includeSystem
+          ].join('|');
+
+          if (!silent || threadKey !== lastRenderedThreadKey) {
+            const wasNearBottom = !silent || (messagesScroll.scrollHeight - messagesScroll.clientHeight - messagesScroll.scrollTop <= 160);
+            const cards = detail.messages.map(message => renderMessageCard(message, requester, responder));
+            if (running) cards.push(renderRunningBubble(running, responder, detail.totalMessages === 0));
+            cards.at(-1)?.classList.add('msg-latest');
+            thread.replaceChildren(...(cards.length ? cards : [el('div', {class: 'empty', text: '当前筛选条件下没有消息。'})]));
+            lastRenderedThreadKey = threadKey;
+            if (wasNearBottom) {
+              requestAnimationFrame(() => { if (request === detailRequest) scrollToLatest(); });
+            } else {
+              updateJumpButton();
+            }
+          }
+          scheduleTranscriptPoll();
         } catch (err) {
           if (request !== detailRequest) return;
-          transcriptTitle.textContent = '会话读取失败';
-          direction.hidden = transcriptLocation.hidden = true;
-          renderTranscriptUsage();
-          thread.replaceChildren(el('div', {class: 'empty', text: '读取对话失败：' + err.message}));
+          if (!silent) {
+            activeDetailRunning = false;
+            transcriptTitle.textContent = '会话读取失败';
+            direction.hidden = transcriptLocation.hidden = true;
+            renderDetailRunningBadge(null);
+            renderTranscriptUsage();
+            thread.replaceChildren(el('div', {class: 'empty', text: '读取对话失败：' + err.message}));
+          }
         }
       }
 
@@ -1840,6 +2209,16 @@
         if (activeSession) selectTranscript(activeSession.provider, activeSession.sessionId);
       }
 
+      setInterval(tickElapsed, 1000);
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+          clearTimeout(pollTimer);
+        } else if (!transcriptsView.hidden && !dashboardShell.hidden) {
+          void loadTranscriptList({silent: true});
+          if (activeSession) void selectTranscript(activeSession.provider, activeSession.sessionId, {silent: true});
+        }
+      });
+
       subtitle.addEventListener('click', () => copyText(subtitle.textContent));
       messagesScroll.addEventListener('scroll', updateJumpButton, {passive: true});
       jumpLatest.addEventListener('click', () => {
@@ -1850,11 +2229,11 @@
         loadTranscriptList();
         refreshTranscript();
       });
-      document.getElementById('tx-provider').addEventListener('change', loadTranscriptList);
+      document.getElementById('tx-provider').addEventListener('change', () => loadTranscriptList());
       let searchTimer;
       document.getElementById('tx-search').addEventListener('input', () => {
         clearTimeout(searchTimer);
-        searchTimer = setTimeout(loadTranscriptList, 200);
+        searchTimer = setTimeout(() => loadTranscriptList(), 200);
       });
       document.getElementById('tx-show-tools').addEventListener('change', refreshTranscript);
       document.getElementById('tx-show-system').addEventListener('change', refreshTranscript);

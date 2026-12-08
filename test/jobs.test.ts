@@ -26,24 +26,36 @@ test('all delegation tools advertise and enforce prompt and path limits before d
       return JSON.parse((await responses.next()).value);
     };
     const hostInstructions = (await rpc('initialize',{})).result.instructions;
+    assert.match(hostInstructions,/1:1 host-to-child binding/);
     assert.match(hostInstructions,/natural-language request into a brief yourself/);
-    const budget = /Before drafting input, budget 3000 Unicode code points\..*exceed 4000/;
+    const budget = /Before drafting input, budget 3000 Unicode code points.*4000/;
     assert.match(hostInstructions,budget);
     assert.match(hostInstructions,/one owner per deliverable and check/);
-    assert.match(hostInstructions,/independently verifiable deliverables/);
+    assert.match(hostInstructions,/independent deliverables/);
+    assert.match(hostInstructions,/tightly scoped/);
+    assert.match(hostInstructions,/runnable in the child's sandbox/);
+    assert.match(hostInstructions,/prefer git diff/);
     assert.match(hostInstructions,/before starting the next step/);
     const listed = (await rpc('tools/list',{})).result.tools;
     const names = client === 'antigravity' ? ['ask_codex','review_codex'] : ['ask_agy'];
     for (const name of names) {
       const tool = listed.find(tool => tool.name === name);
-      assert.match(tool.description,name === 'review_codex' ? /parent host plans the stages/i : /Post 1-2 sentences in the user chat/);
-      assert.match(tool.description,budget);
+      if (name === 'review_codex') {
+        assert.match(tool.description,/parent host plans stages/i);
+        assert.ok(tool.inputSchema.properties.model && tool.inputSchema.properties.effort && tool.inputSchema.properties.newSession);
+      }
+      assert.ok(tool.inputSchema.required.includes('conversationId'));
       const properties = tool.inputSchema.properties;
+      assert.equal(properties.conversationId.format,'uuid');
       assert.match(properties.requestKey.description,/distinct UUID.*each authorized step/);
       assert.equal(properties.paths.maxItems,5);
       assert.equal(properties.input.maxLength,4000);
       for (const async of [false,true]) {
-        const args = {requestKey:randomUUID(),input:'Read only',projectDir:state,paths,async};
+        const convId = randomUUID();
+        const missingConv = (await rpc('tools/call',{name,arguments:{requestKey:randomUUID(),input:'Read only',projectDir:state,async}})).error;
+        assert.equal(missingConv.message,'conversation_required');
+        assert.match(missingConv.data.hint,/1:1 binding/);
+        const args = {requestKey:randomUUID(),conversationId:convId,input:'Read only',projectDir:state,paths,async};
         assert.equal((await rpc('tools/call',{name,arguments:args})).error.message,'invalid_paths');
         const longInput = {...args,input:'查'.repeat(4001),paths:paths.slice(0,5)};
         const rejected = (await rpc('tools/call',{name,arguments:longInput})).error;
@@ -106,7 +118,7 @@ test('first accepted project delegation offers one authenticated dashboard link 
       const instructions = (await rpc('initialize',{})).result.instructions;
       assert.match(instructions,/built-in side-panel browser/);
       assert.ok(instructions.includes(`pathname ${dashboardPath}`));
-      assert.equal((await call(name,{input:'text only',requestKey:randomUUID()})).dashboard,undefined);
+      assert.equal((await call(name,{input:'text only',conversationId:randomUUID(),requestKey:randomUUID()})).dashboard,undefined);
       const project = {projectDir:state,paths:['test.txt'],ephemeral:true};
       const failed = await call(name,{...project,input:'failed',requestKey:randomUUID()});
       assert.equal(failed.status,'local_error');
@@ -125,7 +137,7 @@ test('first accepted project delegation offers one authenticated dashboard link 
       assert.equal(exchange.status,302);
       assert.equal(exchange.headers.get('location'),dashboardPath);
       const cookie = exchange.headers.get('set-cookie')!;
-      assert.match(cookie,/HttpOnly; SameSite=Strict/);
+      assert.match(cookie,new RegExp(`^lab_page_${url.port}=[a-f0-9]{64}; HttpOnly; SameSite=Strict; Path=${dashboardPath}$`));
       const page = await fetch(url.origin + dashboardPath,{headers:{cookie:cookie.split(';')[0]}});
       assert.equal(page.status,200);
       assert.match(page.headers.get('content-security-policy') ?? '',/frame-ancestors 'none'/);
@@ -163,16 +175,17 @@ test('MCP async jobs support bounded wait, non-destructive wait cancel, job canc
     input.write(JSON.stringify({jsonrpc: '2.0', ...(id !== undefined ? {id} : {}), method, params}) + '\n');
   const read = async () => JSON.parse((await responses.next()).value);
 
+  const convId = randomUUID();
   // Sync validation still blocks invalid async flag and missing write consent before creating a job
-  send(1, 'tools/call', {name: 'ask_codex', arguments: {requestKey:randomUUID(),input: 'bad', async: 'yes'}});
+  send(1, 'tools/call', {name: 'ask_codex', arguments: {requestKey:randomUUID(),conversationId:convId,input: 'bad', async: 'yes'}});
   assert.equal((await read()).error.code, -32602);
-  send(2, 'tools/call', {name: 'ask_codex', arguments: {requestKey:randomUUID(),input: 'write-without-consent', mode: 'implement', async: true}});
+  send(2, 'tools/call', {name: 'ask_codex', arguments: {requestKey:randomUUID(),conversationId:convId,input: 'write-without-consent', mode: 'implement', async: true}});
   const consent = await read();
   assert.equal(consent.result.isError, true);
   assert.equal(JSON.parse(consent.result.content[0].text).status, 'write_consent_required');
 
   // Start async job -> immediate running handle with 600s default timeout
-  send(3, 'tools/call', {name: 'ask_codex', arguments: {requestKey:randomUUID(),input: 'job-one', mode: 'analyze', async: true}});
+  send(3, 'tools/call', {name: 'ask_codex', arguments: {requestKey:randomUUID(),conversationId:convId,input: 'job-one', mode: 'analyze', async: true}});
   const started = JSON.parse((await read()).result.content[0].text);
   assert.equal(started.status, 'running');
   assert.equal(started.timeoutMs, ASYNC_DEFAULT_TIMEOUT_MS);
@@ -216,7 +229,7 @@ test('MCP async jobs support bounded wait, non-destructive wait cancel, job canc
   assert.equal(JSON.parse(missing.result.content[0].text).status, 'job_not_found');
 
   // Cancel running job via codex_job(action: 'cancel')
-  send(9, 'tools/call', {name: 'ask_codex', arguments: {requestKey:randomUUID(),input: 'job-two', async: true, timeoutMs: 30000}});
+  send(9, 'tools/call', {name: 'ask_codex', arguments: {requestKey:randomUUID(),conversationId:convId,input: 'job-two', async: true, timeoutMs: 30000}});
   const second = JSON.parse((await read()).result.content[0].text);
   send(10, 'tools/call', {name: 'codex_job', arguments: {action: 'cancel', jobId: second.jobId}});
   const cancelled = JSON.parse((await read()).result.content[0].text);
@@ -225,7 +238,7 @@ test('MCP async jobs support bounded wait, non-destructive wait cancel, job canc
   assert.equal(cancelled.result.status, 'cancelled');
 
   // Closing MCP transport aborts any still-running background job
-  send(11, 'tools/call', {name: 'ask_codex', arguments: {requestKey:randomUUID(),input: 'job-three', async: true}});
+  send(11, 'tools/call', {name: 'ask_codex', arguments: {requestKey:randomUUID(),conversationId:convId,input: 'job-three', async: true}});
   await read();
   assert.equal(pending.get('job-three')?.signal.aborted, false);
   input.end();
@@ -245,7 +258,7 @@ test('Codex MCP surface supports symmetric ask_agy async jobs via agy_job', asyn
     input.write(JSON.stringify({jsonrpc: '2.0', id, method, params}) + '\n');
   const read = async () => JSON.parse((await responses.next()).value);
 
-  send(1, 'tools/call', {name: 'ask_agy', arguments: {requestKey:randomUUID(),input: 'analyze module', async: true}});
+  send(1, 'tools/call', {name: 'ask_agy', arguments: {requestKey:randomUUID(),conversationId:randomUUID(),input: 'analyze module', async: true}});
   const started = JSON.parse((await read()).result.content[0].text);
   assert.equal(started.status, 'running');
   assert.equal(started.provider, 'agy');
@@ -281,4 +294,15 @@ test('a lost response, another worker and a restart never dispatch the same key 
     for(const name of await fs.readdir(path.join(state,'requests')))
       assert.doesNotMatch(await fs.readFile(path.join(state,'requests',name),'utf8'),/private/);
   }
+  // Corrupted .done receipt recovers gracefully, missing reservation returns conflict, and providers do not collide in memory.
+  const corruptedKey = randomUUID();
+  await fs.writeFile(path.join(state, 'requests', 'codex-' + corruptedKey + '.done'), '{truncated');
+  const mgr = new JobManager(state);
+  assert.deepEqual(await mgr.handle({action: 'status', jobId: corruptedKey}, 'codex'), {status: 'recovery_only', jobId: corruptedKey});
+  assert.equal(mgr.start('codex', 'ask', 1000, async () => ({status: 'ok'}), corruptedKey, 'sig').status, 'request_key_conflict');
+  const sharedKey = randomUUID();
+  assert.equal(mgr.start('codex', 'ask', 1000, async () => ({status: 'ok', answer: 'from-codex'}), sharedKey, 'sig').status, 'running');
+  assert.equal(mgr.start('agy', 'ask', 1000, async () => ({status: 'ok', answer: 'from-agy'}), sharedKey, 'sig').status, 'running');
+  assert.equal((await mgr.handle({action: 'join', jobId: sharedKey}, 'codex')).result.answer, 'from-codex');
+  assert.equal((await mgr.handle({action: 'join', jobId: sharedKey}, 'agy')).result.answer, 'from-agy');
 });

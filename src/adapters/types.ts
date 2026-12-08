@@ -38,9 +38,9 @@ export interface AdapterResult {
 }
 
 export interface BridgeAdapter {
-  name: 'exec' | 'app-server' | 'agy';
+  name: 'exec' | 'app-server' | 'agy' | 'agy-acp';
   prepare?(cwd: string, deadline: number, signal?: AbortSignal): Promise<void>;
   execute(request: ExecRequest, workspace: string, prompt: string, deadline: number,
-          signal?: AbortSignal, onDispatch?: () => void): Promise<AdapterResult>;
+          signal?: AbortSignal, onDispatch?: () => void, onSession?: (sessionId: string) => void): Promise<AdapterResult>;
 }
 export interface CodexAdapter extends BridgeAdapter { name: 'exec' | 'app-server' }

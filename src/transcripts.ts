@@ -1,21 +1,25 @@
 import path from 'node:path';
 import os from 'node:os';
-import {createReadStream} from 'node:fs';
+import {createReadStream, type Stats} from 'node:fs';
 import {createInterface} from 'node:readline';
 import * as fs from 'node:fs/promises';
-import {readBindings, stateDir, type Binding} from './state.ts';
+import {readActiveRuns, readBindings, stateDir, type ActiveRun, type Binding} from './state.ts';
 import {modes} from './adapters/types.ts';
 
 const uuidPattern = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
 const rolloutUuidPattern = /([\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12})\.jsonl$/i;
 const codexBridgeHeader = /^Act as (?:one external (?:Codex )?agent|a single external subagent)\./;
-const agyBridgeMarker = /Authorized project root \(absolute path\):|This request has no project directory\.|Act as one external (?:Codex )?agent\.|Act as a single external subagent\./;
+const agyLegacyBridgeHeader = /^(?:Authorized project root \(absolute path\):|This request has no project directory\.)/;
 const agyInternalNudge = /^You did not call any tools\.\s+You should continue calling tools/i;
 const codexRuntimeWrapper = /^(?:<environment_context>[\s\S]*<\/environment_context>|<permissions instructions>[\s\S]*<\/permissions instructions>|<collaboration_mode>[\s\S]*<\/collaboration_mode>|#{1,6}[\t ]+AGENTS?(?:\.override)?\.md[\t ]+instructions\b[^\r\n]*\s*<INSTRUCTIONS>[\s\S]*<\/INSTRUCTIONS>)$/i;
 const codexPreviewBytes = 524289;
 const agyPreviewBytes = 131073;
 const transcriptReadBytes = 8 * 1024 * 1024;
-const requesterFileLimit = 30;
+const requesterFileLimit = 10;
+const requesterTailBytes = 2 * 1024 * 1024;
+const stateScanLimit = 4096;
+const stateFileLimit = 1024;
+const stateMetadataBytes = 16 * 1024;
 
 export type TranscriptProvider = 'codex' | 'agy';
 
@@ -27,6 +31,14 @@ interface ModelSettings {
 export interface TranscriptSideInfo extends ModelSettings {
   agent: TranscriptProvider;
   source?: 'transcript' | 'binding' | 'log' | 'config';
+}
+
+export interface TranscriptRunningInfo {
+  startedAt: string;
+  mode?: string;
+  scope?: string;
+  model?: string;
+  effort?: string;
 }
 
 export interface TranscriptSummary {
@@ -41,6 +53,7 @@ export interface TranscriptSummary {
   mode?: string;
   preview?: string;
   binding?: Pick<Binding, 'conversationId' | 'projectRoot' | 'scope' | 'turns'>;
+  running?: TranscriptRunningInfo;
 }
 
 export interface TranscriptMessageMeta {
@@ -106,8 +119,10 @@ export interface TranscriptDetail {
   requester?: TranscriptSideInfo;
   responder?: TranscriptSideInfo;
   usage?: TranscriptUsage;
+  running?: TranscriptRunningInfo;
   totalMessages: number;
   truncatedFile: boolean;
+  truncatedMessages?: boolean;
   messages: TranscriptMessage[];
 }
 
@@ -116,6 +131,7 @@ export interface TranscriptRoots {
   appServerHome?: string;
   agyCliBrainDir?: string;
   agyHostBrainDir?: string;
+  allowHostTranscriptScan?: boolean;
   configDefaults?: {codexModel?: string; codexEffort?: string; agyModel?: string; agyEffort?: string};
   modelContextWindows?: Record<string, number>;
   state?: string;
@@ -133,6 +149,7 @@ function defaultRoots(roots: TranscriptRoots = {}) {
     agyCliBrainDir: roots.agyCliBrainDir ?? path.join(home, '.gemini', 'antigravity-cli', 'brain'),
     agyHostBrainDir: roots.agyHostBrainDir ?? (roots.agyCliBrainDir === undefined
       ? path.join(home, '.gemini', 'antigravity', 'brain') : undefined),
+    allowHostTranscriptScan: roots.allowHostTranscriptScan === true,
     configDefaults: roots.configDefaults,
     modelContextWindows: roots.modelContextWindows,
     state: roots.state ?? stateDir()
@@ -181,11 +198,15 @@ function finishOutcome(calls: unknown) {
     return JSON.stringify(body);
   } catch {return '';}
 }
-function parseBridgeUserPrompt(raw: string): {role: 'user' | 'system'; text: string; meta: TranscriptMessageMeta} {
+function unwrapUserPrompt(raw: string) {
   let body = raw.trim();
   const wrapped = body.match(/^<USER_REQUEST>\s*([\s\S]*?)(?:\s*<\/USER_REQUEST>(?=\s*(?:<ADDITIONAL_METADATA>|<USER_SETTINGS_CHANGE>|$))|$)/);
   if (wrapped) body = wrapped[1].trim();
-  if (/^\/plan\s+/.test(body)) body = body.replace(/^\/plan\s+/, '').trim();
+  return body.replace(/^\/plan\s+/, '').trim();
+}
+
+function parseBridgeUserPrompt(raw: string): {role: 'user' | 'system'; text: string; meta: TranscriptMessageMeta} {
+  let body = unwrapUserPrompt(raw);
   if (agyInternalNudge.test(body)) {
     return {role: 'system', text: body, meta: {internalNudge: true}};
   }
@@ -243,8 +264,9 @@ function parseBridgeUserPrompt(raw: string): {role: 'user' | 'system'; text: str
   }
 
   const cleaned = kept.join('\n\n').trim() || (meta.projectDocs ? '' : body.trim());
-  const request = body.match(/(?:^|\n\n)Host request \((\d+) UTF-16 units\):\n/);
-  return {role: 'user', text: request ? body.slice(request.index! + request[0].length).slice(0, Number(request[1])) : cleaned, meta};
+  const normalizedBody = body.replace(/\r\n/g, '\n');
+  const request = normalizedBody.match(/(?:^|\n\n)Host request \((\d+) UTF-16 units\):\n/);
+  return {role: 'user', text: request ? normalizedBody.slice(request.index! + request[0].length).slice(0, Number(request[1])) : cleaned, meta};
 }
 
 function validOutcome(doc: any) {
@@ -309,7 +331,7 @@ function eventSettings(provider: TranscriptProvider, event: any): ModelSettings 
   if (provider === 'agy' && event?.type === 'PLANNER_RESPONSE') {
     const model = typeof event.model === 'string' ? event.model : undefined;
     const effort = event.effort ?? event.reasoning_effort ?? event.thinking_level ??
-      model?.match(/-(minimal|low|medium|high|xhigh)$/)?.[1];
+      model?.match(/-(minimal|low|medium|high|xhigh|max)$/)?.[1];
     return {model, effort: typeof effort === 'string' ? effort : undefined};
   }
   return {};
@@ -325,7 +347,11 @@ function positiveWindow(value: unknown): number | undefined {
 
 function estimateAgyContextWindow(model: string | undefined): number | undefined {
   if (!model) return undefined;
-  if (/^gemini(?:$|-)/i.test(model)) return 1_000_000;
+  // Antigravity enforces automatic compaction well below raw 1M Gemini windows:
+  // Gemini 4 / Orchestrator compact at 512k; legacy Gemini 3.x and earlier compact at 256k.
+  if (/^gemini-[123](?:$|[.-])/i.test(model)) return 256_000;
+  if (/^gemini(?:$|-)/i.test(model)) return 512_000;
+  if (/^claude(?:-[a-z]+)*-(?:[5-9]|[1-9]\d)(?:$|[.-])/i.test(model)) return 1_000_000;
   if (/^claude(?:$|-)/i.test(model)) return 200_000;
   return undefined;
 }
@@ -444,7 +470,7 @@ async function trackFullTranscriptUsage(file: string, size: number, record: (eve
 }
 
 // Search backwards to find recent settings without parsing earlier conversation history.
-async function sniffLatestSettings(provider: TranscriptProvider, file: string): Promise<ModelSettings> {
+async function sniffLatestSettings(provider: TranscriptProvider, file: string, maxBytes = Infinity): Promise<ModelSettings> {
   const handle = await fs.open(file, 'r').catch(() => undefined);
   if (!handle) return {};
   const latest: ModelSettings = {};
@@ -453,8 +479,9 @@ async function sniffLatestSettings(provider: TranscriptProvider, file: string): 
     const stat = await handle.stat();
     if (!stat.isFile()) return latest;
     let position = stat.size;
-    while (position > 0) {
-      const chunk = Buffer.alloc(Math.min(position, 64 * 1024));
+    const start = Math.max(0, position - maxBytes);
+    while (position > start) {
+      const chunk = Buffer.alloc(Math.min(position - start, 64 * 1024));
       position -= chunk.length;
       const {bytesRead} = await handle.read(chunk, 0, chunk.length, position);
       let end = bytesRead;
@@ -494,12 +521,133 @@ interface BridgeIndex {
   bySession: Map<string, Binding>;
   knownIds: Set<string>;
   logMeta: Map<string, BridgeLogMeta>;
+  requestKeys: Map<string, Set<string>>;
+  activeBySession: Map<string, ActiveRun>;
+}
+
+function toRunningInfo(run: ActiveRun): TranscriptRunningInfo {
+  return {
+    startedAt: run.startedAt,
+    ...(run.mode ? {mode: run.mode} : {}),
+    ...(run.scope ? {scope: run.scope} : {}),
+    ...(run.model ? {model: run.model} : {}),
+    ...(run.effort ? {effort: run.effort} : {})
+  };
+}
+
+interface CachedLogEntry {
+  mtimeMs: number;
+  size: number;
+  ino: number;
+  sessionKey?: string;
+  mode?: string;
+  projectRoot?: string;
+  conversationId?: string;
+  model?: string;
+  effort?: string;
+}
+
+interface CachedLegacyEntry {
+  mtimeMs: number;
+  size: number;
+  ino: number;
+  sessionKey: string;
+  mode?: string;
+  projectRoot?: string;
+}
+
+interface CachedReceipt {
+  mtimeMs: number;
+  size: number;
+  ino: number;
+  provider: TranscriptProvider;
+  key: string;
+  sessionId?: string;
+}
+
+interface StateFileCaches {
+  logs: Map<string, CachedLogEntry>;
+  sessions: Map<string, CachedLegacyEntry>;
+  requests: Map<string, CachedReceipt>;
+}
+
+const stateCaches = new Map<string, StateFileCaches>();
+const requesterCallCache = new Map<string, {mtimeMs: number; size: number; calls: RequesterCall[]}>();
+
+function getStateCache(state: string): StateFileCaches {
+  let cache = stateCaches.get(state);
+  if (!cache) {
+    if (stateCaches.size >= 16) stateCaches.delete(stateCaches.keys().next().value!);
+    cache = {logs: new Map(), sessions: new Map(), requests: new Map()};
+    stateCaches.set(state, cache);
+  }
+  return cache;
+}
+
+async function stateMetadataFiles(state: string, subdir: string, pattern: RegExp) {
+  const dir = path.join(state, subdir);
+  const files: {name: string; file: string; stat: Stats}[] = [];
+  if (!(await fs.lstat(dir).catch(() => undefined))?.isDirectory()) return files;
+  const entries = await fs.opendir(dir).catch(() => undefined);
+  if (!entries) return files;
+  try {
+    let scanned = 0;
+    for await (const entry of entries) {
+      if (++scanned > stateScanLimit) break;
+      if (!entry.isFile() || !pattern.test(entry.name)) continue;
+      const file = path.join(dir, entry.name);
+      const stat = await fs.lstat(file).catch(() => undefined);
+      if (stat?.isFile() && stat.size <= stateMetadataBytes) files.push({name: entry.name, file, stat});
+    }
+  } catch { /* The state directory may disappear during a scan. */ }
+  return files.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs).slice(0, stateFileLimit);
+}
+
+async function readStateMetadata(file: string, stat: Stats) {
+  const handle = await fs.open(file, 'r');
+  try {
+    const opened = await handle.stat();
+    if (!opened.isFile() || opened.size !== stat.size) return undefined;
+    const bytes = Buffer.alloc(stat.size + 1);
+    const {bytesRead} = await handle.read(bytes, 0, bytes.length, 0);
+    const current = await fs.lstat(file);
+    if (bytesRead === stat.size && current.isFile() && current.ino === stat.ino &&
+        current.size === stat.size && current.mtimeMs === stat.mtimeMs) {
+      return JSON.parse(bytes.toString('utf8', 0, bytesRead));
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
+async function syncDoneReceipts(state: string) {
+  const cache = getStateCache(state);
+  const next = new Map<string, CachedReceipt>();
+  for (const {name, file, stat} of await stateMetadataFiles(state, 'requests', /^(codex|agy)-[\da-f-]{36}\.done$/i)) {
+    const provider = name.slice(0, name.indexOf('-'));
+    if (provider !== 'codex' && provider !== 'agy') continue;
+    const key = normalizedUuid(name.slice(provider.length + 1, -5));
+    if (!key) continue;
+    let cached = cache.requests.get(name);
+    if (!cached || cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size || cached.ino !== stat.ino) {
+      cached = {mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino, provider, key};
+      try {
+        const receipt = await readStateMetadata(file, stat);
+        cached.sessionId = normalizedUuid(receipt?.sessionId);
+      } catch { /* A receipt may have disappeared or be unreadable. */ }
+    }
+    next.set(name, cached);
+  }
+  cache.requests = next;
+  return next;
 }
 
 async function loadBridgeIndex(state: string): Promise<BridgeIndex> {
   const bySession = new Map<string, Binding>();
   const knownIds = new Set<string>();
   const logMeta = new Map<string, BridgeLogMeta>();
+  const requestKeys = new Map<string, Set<string>>();
+  const cache = getStateCache(state);
 
   const bindings = await readBindings(state).catch(() => ({}));
   for (const b of Object.values(bindings)) {
@@ -510,54 +658,85 @@ async function loadBridgeIndex(state: string): Promise<BridgeIndex> {
     }
   }
 
-  // Historical bridge run logs (metadata only)
-  const logsDir = path.join(state, 'logs');
-  const logEntries = await fs.readdir(logsDir, {withFileTypes: true}).catch(() => []);
-  for (const entry of logEntries) {
-    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
-    try {
-      const file = path.join(logsDir, entry.name);
-      const data = JSON.parse(await fs.readFile(file, 'utf8'));
-      if (typeof data.sessionId === 'string' && uuidPattern.test(data.sessionId)) {
-        const prov: TranscriptProvider = data.provider === 'agy' ? 'agy' : 'codex';
-        const k = prov + ':' + data.sessionId.toLowerCase();
-        knownIds.add(k);
-        const meta = logMeta.get(k) ?? {mode: data.mode, projectRoot: data.projectRoot, conversationId: data.conversationId};
-        logMeta.set(k, meta);
-        if (typeof data.model === 'string' || typeof data.effort === 'string') {
-          const {mtimeMs} = await fs.stat(file);
-          if (typeof data.model === 'string' && mtimeMs >= (meta.modelTime ?? -Infinity)) {
-            meta.model = data.model;
-            meta.modelTime = mtimeMs;
-          }
-          if (typeof data.effort === 'string' && mtimeMs >= (meta.effortTime ?? -Infinity)) {
-            meta.effort = data.effort;
-            meta.effortTime = mtimeMs;
-          }
+  // Historical bridge run logs (metadata only, cached per file mtime/size/ino)
+  const nextLogs = new Map<string, CachedLogEntry>();
+  for (const {name, file, stat} of await stateMetadataFiles(state, 'logs', /\.json$/)) {
+    let cached = cache.logs.get(name);
+    if (!cached || cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size || cached.ino !== stat.ino) {
+      cached = {mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino};
+      try {
+        const data = await readStateMetadata(file, stat);
+        if (typeof data?.sessionId === 'string' && uuidPattern.test(data.sessionId)) {
+          const prov: TranscriptProvider = data.provider === 'agy' ? 'agy' : 'codex';
+          cached.sessionKey = prov + ':' + data.sessionId.toLowerCase();
+          if (typeof data.mode === 'string') cached.mode = data.mode;
+          if (typeof data.projectRoot === 'string') cached.projectRoot = data.projectRoot;
+          if (typeof data.conversationId === 'string') cached.conversationId = data.conversationId;
+          if (typeof data.model === 'string') cached.model = data.model;
+          if (typeof data.effort === 'string') cached.effort = data.effort;
         }
+      } catch { /* ignore unreadable log */ }
+    }
+    nextLogs.set(name, cached);
+    if (cached.sessionKey) {
+      knownIds.add(cached.sessionKey);
+      const meta = logMeta.get(cached.sessionKey) ?? {mode: cached.mode, projectRoot: cached.projectRoot, conversationId: cached.conversationId};
+      logMeta.set(cached.sessionKey, meta);
+      if (cached.model !== undefined && cached.mtimeMs >= (meta.modelTime ?? -Infinity)) {
+        meta.model = cached.model;
+        meta.modelTime = cached.mtimeMs;
       }
-    } catch { /* ignore unreadable log */ }
-  }
-
-  // Legacy bridge session files (%LOCALAPPDATA%/LocalAgentBridge/sessions/<uuid>.json)
-  const legacyDir = path.join(state, 'sessions');
-  const legacyEntries = await fs.readdir(legacyDir, {withFileTypes: true}).catch(() => []);
-  for (const entry of legacyEntries) {
-    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
-    const id = entry.name.slice(0, -5);
-    if (!uuidPattern.test(id)) continue;
-    try {
-      const data = JSON.parse(await fs.readFile(path.join(legacyDir, entry.name), 'utf8'));
-      const prov: TranscriptProvider = data?.binding?.target === 'antigravity' ? 'agy' : 'codex';
-      const k = prov + ':' + id.toLowerCase();
-      knownIds.add(k);
-      if (!logMeta.has(k)) logMeta.set(k, {mode: data?.binding?.mode, projectRoot: data?.binding?.root});
-    } catch {
-      knownIds.add('codex:' + id.toLowerCase());
+      if (cached.effort !== undefined && cached.mtimeMs >= (meta.effortTime ?? -Infinity)) {
+        meta.effort = cached.effort;
+        meta.effortTime = cached.mtimeMs;
+      }
     }
   }
+  cache.logs = nextLogs;
 
-  return {bySession, knownIds, logMeta};
+  // Legacy bridge session files (%LOCALAPPDATA%/LocalAgentBridge/sessions/<uuid>.json)
+  const nextSessions = new Map<string, CachedLegacyEntry>();
+  for (const {name, file, stat} of await stateMetadataFiles(state, 'sessions', /^[\da-f-]{36}\.json$/i)) {
+    const id = name.slice(0, -5);
+    if (!uuidPattern.test(id)) continue;
+    let cached = cache.sessions.get(name);
+    if (!cached || cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size || cached.ino !== stat.ino) {
+      cached = {mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino, sessionKey: 'codex:' + id.toLowerCase()};
+      try {
+        const data = await readStateMetadata(file, stat);
+        const prov: TranscriptProvider = data?.binding?.target === 'antigravity' ? 'agy' : 'codex';
+        cached.sessionKey = prov + ':' + id.toLowerCase();
+        if (typeof data?.binding?.mode === 'string') cached.mode = data.binding.mode;
+        if (typeof data?.binding?.root === 'string') cached.projectRoot = data.binding.root;
+      } catch { /* fallback codex key */ }
+    }
+    nextSessions.set(name, cached);
+    knownIds.add(cached.sessionKey);
+    if (!logMeta.has(cached.sessionKey) && (cached.mode !== undefined || cached.projectRoot !== undefined)) {
+      logMeta.set(cached.sessionKey, {mode: cached.mode, projectRoot: cached.projectRoot});
+    }
+  }
+  cache.sessions = nextSessions;
+
+  for (const item of (await syncDoneReceipts(state)).values()) {
+    if (!item.sessionId) continue;
+    const session = item.provider + ':' + item.sessionId;
+    knownIds.add(session);
+    const keys = requestKeys.get(session) ?? new Set<string>();
+    keys.add(item.key);
+    requestKeys.set(session, keys);
+  }
+
+  const activeBySession = new Map<string, ActiveRun>();
+  for (const run of await readActiveRuns(state).catch(() => [])) {
+    if (!run.sessionId) continue;
+    const session = run.provider + ':' + run.sessionId.toLowerCase();
+    knownIds.add(session);
+    const existing = activeBySession.get(session);
+    if (!existing || run.startedAt >= existing.startedAt) activeBySession.set(session, run);
+  }
+
+  return {bySession, knownIds, logMeta, requestKeys, activeBySession};
 }
 
 async function collectCodexFiles(dirs: string[]) {
@@ -642,7 +821,8 @@ async function sniffCodexMeta(file: string) {
 }
 
 async function sniffAgyMeta(file: string) {
-  let isBridge = false, cwd: string | undefined, model: string | undefined, effort: string | undefined, mode: string | undefined, preview: string | undefined;
+  let isBridge = false, hasUserInput = false;
+  let cwd: string | undefined, model: string | undefined, effort: string | undefined, mode: string | undefined, preview: string | undefined;
   const stream = createReadStream(file, {encoding: 'utf8', start: 0, end: agyPreviewBytes - 1});
   const rl = createInterface({input: stream, crlfDelay: Infinity});
   let count = 0;
@@ -650,19 +830,18 @@ async function sniffAgyMeta(file: string) {
     for await (const line of rl) {
       if (++count > 40) break;
       if (!line.trim()) continue;
-      if (!isBridge && agyBridgeMarker.test(line)) isBridge = true;
       try {
         const event = JSON.parse(line);
-        if (!preview && event.type === 'USER_INPUT') {
-          const raw = extractText(event.content).trim();
-          if (raw) {
-            if (agyBridgeMarker.test(raw)) isBridge = true;
-            const parsed = parseBridgeUserPrompt(raw);
-            if (parsed.role === 'user') {
-              if (parsed.meta.mode && !mode) mode = parsed.meta.mode;
-              if (parsed.meta.projectRoot && !cwd) cwd = parsed.meta.projectRoot;
-              preview = parsed.text.replace(/\s+/g, ' ').slice(0, 140);
-            }
+        if (!hasUserInput && event.type === 'USER_INPUT') {
+          const raw = extractText(event.content);
+          const parsed = parseBridgeUserPrompt(raw);
+          if (parsed.role === 'user') {
+            hasUserInput = true;
+            const prompt = unwrapUserPrompt(raw);
+            isBridge = (codexBridgeHeader.test(prompt) || agyLegacyBridgeHeader.test(prompt)) && modes.some(m => m === parsed.meta.mode);
+            mode = parsed.meta.mode;
+            cwd = parsed.meta.projectRoot;
+            preview = parsed.text.replace(/\s+/g, ' ').slice(0, 140);
           }
         }
         if (event.type === 'PLANNER_RESPONSE') {
@@ -676,7 +855,7 @@ async function sniffAgyMeta(file: string) {
     rl.close();
     stream.destroy();
   }
-  return {isBridge, cwd, model, effort, mode, preview, hitLineLimit: count > 40};
+  return {isBridge, hasUserInput, cwd, model, effort, mode, preview, hitLineLimit: count > 40};
 }
 
 export async function listTranscripts(options: {
@@ -694,12 +873,21 @@ export async function listTranscripts(options: {
 
   const index = await loadBridgeIndex(cfg.state);
   const summaries: TranscriptSummary[] = [];
+  const matchesQuery = (item: TranscriptSummary) => !query || (
+    item.sessionId.toLowerCase().includes(query) ||
+    (item.cwd ?? '').toLowerCase().includes(query) ||
+    (item.mode ?? '').toLowerCase().includes(query) ||
+    (item.preview ?? '').toLowerCase().includes(query) ||
+    (item.binding?.conversationId ?? '').toLowerCase().includes(query)
+  );
+
+  const seenKeys = new Set<string>();
 
   if (provider === 'all' || provider === 'codex') {
     const files = await collectCodexFiles(cfg.codexDirs);
-    let scanned = 0;
+    let scanned = 0, matched = 0;
     for (const item of files) {
-      if (summaries.length >= limit || scanned >= 250) break;
+      if (matched >= limit || scanned >= 250) break;
       const key = 'codex:' + item.sessionId.toLowerCase();
       const known = index.knownIds.has(key);
       scanned++;
@@ -708,28 +896,34 @@ export async function listTranscripts(options: {
       if (bridgeOnly && (meta.isGuardian || (!known && !meta.isBridge))) continue;
       const binding = index.bySession.get(key);
       const lm = index.logMeta.get(key);
+      const active = index.activeBySession.get(key);
       const latest = meta.hitLineLimit || item.size > codexPreviewBytes ? await sniffLatestSettings('codex', item.file) : meta;
-      summaries.push({
+      const summary: TranscriptSummary = {
         provider: 'codex',
         source: 'codex',
         sessionId: item.sessionId,
         updatedAt: new Date(item.mtimeMs).toISOString(),
         sizeBytes: item.size,
-        cwd: binding?.projectRoot ?? lm?.projectRoot ?? meta.cwd,
-        model: meta.model,
-        effort: latest.effort ?? meta.effort,
-        mode: meta.mode ?? lm?.mode,
+        cwd: binding?.projectRoot ?? active?.projectRoot ?? lm?.projectRoot ?? meta.cwd,
+        model: latest.model ?? active?.model ?? meta.model,
+        effort: latest.effort ?? active?.effort ?? meta.effort,
+        mode: active?.mode ?? meta.mode ?? lm?.mode,
         preview: meta.preview,
-        ...(binding ? {binding: {conversationId: binding.conversationId, projectRoot: binding.projectRoot, scope: binding.scope, turns: binding.turns}} : {})
-      });
+        ...(binding ? {binding: {conversationId: binding.conversationId, projectRoot: binding.projectRoot, scope: binding.scope, turns: binding.turns}} : {}),
+        ...(active ? {running: toRunningInfo(active)} : {})
+      };
+      seenKeys.add(key);
+      if (!matchesQuery(summary)) continue;
+      summaries.push(summary);
+      matched++;
     }
   }
 
   if (provider === 'all' || provider === 'agy') {
     const files = await collectAgyCliFiles(cfg.agyCliBrainDir);
-    let scanned = 0;
+    let scanned = 0, matched = 0;
     for (const item of files) {
-      if (summaries.filter(s => s.provider === 'agy').length >= limit || scanned >= 250) break;
+      if (matched >= limit || scanned >= 250) break;
       const key = 'agy:' + item.sessionId.toLowerCase();
       const known = index.knownIds.has(key);
       scanned++;
@@ -738,34 +932,54 @@ export async function listTranscripts(options: {
       if (bridgeOnly && !known && !meta.isBridge) continue;
       const binding = index.bySession.get(key);
       const lm = index.logMeta.get(key);
+      const active = index.activeBySession.get(key);
       const latest = meta.hitLineLimit || item.size > agyPreviewBytes ? await sniffLatestSettings('agy', item.file) : meta;
-      summaries.push({
+      const summary: TranscriptSummary = {
         provider: 'agy',
         source: 'agy-cli',
         sessionId: item.sessionId,
         updatedAt: new Date(item.mtimeMs).toISOString(),
         sizeBytes: item.size,
-        cwd: binding?.projectRoot ?? lm?.projectRoot ?? meta.cwd,
-        model: meta.model,
-        effort: latest.effort ?? meta.effort,
-        mode: meta.mode ?? lm?.mode,
+        cwd: binding?.projectRoot ?? active?.projectRoot ?? lm?.projectRoot ?? meta.cwd,
+        model: latest.model ?? active?.model ?? meta.model,
+        effort: latest.effort ?? active?.effort ?? meta.effort,
+        mode: active?.mode ?? meta.mode ?? lm?.mode,
         preview: meta.preview,
-        ...(binding ? {binding: {conversationId: binding.conversationId, projectRoot: binding.projectRoot, scope: binding.scope, turns: binding.turns}} : {})
-      });
+        ...(binding ? {binding: {conversationId: binding.conversationId, projectRoot: binding.projectRoot, scope: binding.scope, turns: binding.turns}} : {}),
+        ...(active ? {running: toRunningInfo(active)} : {})
+      };
+      seenKeys.add(key);
+      if (!matchesQuery(summary)) continue;
+      summaries.push(summary);
+      matched++;
     }
   }
 
-  summaries.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  for (const [key, active] of index.activeBySession) {
+    if (seenKeys.has(key) || !active.sessionId) continue;
+    if (provider !== 'all' && active.provider !== provider) continue;
+    const binding = index.bySession.get(key);
+    const summary: TranscriptSummary = {
+      provider: active.provider,
+      source: active.provider === 'codex' ? 'codex' : 'agy-cli',
+      sessionId: active.sessionId,
+      updatedAt: active.startedAt,
+      sizeBytes: 0,
+      cwd: binding?.projectRoot ?? active.projectRoot,
+      model: active.model,
+      effort: active.effort,
+      mode: active.mode,
+      ...(binding ? {binding: {conversationId: binding.conversationId, projectRoot: binding.projectRoot, scope: binding.scope, turns: binding.turns}} : {}),
+      running: toRunningInfo(active)
+    };
+    if (!matchesQuery(summary)) continue;
+    summaries.push(summary);
+  }
 
-  const filtered = query ? summaries.filter(item =>
-    item.sessionId.toLowerCase().includes(query) ||
-    (item.cwd ?? '').toLowerCase().includes(query) ||
-    (item.mode ?? '').toLowerCase().includes(query) ||
-    (item.preview ?? '').toLowerCase().includes(query) ||
-    (item.binding?.conversationId ?? '').toLowerCase().includes(query)
-  ) : summaries;
-
-  return filtered.slice(0, limit);
+  const activityTime = (item: TranscriptSummary) =>
+    item.running && item.running.startedAt > item.updatedAt ? item.running.startedAt : item.updatedAt;
+  summaries.sort((a, b) => activityTime(b).localeCompare(activityTime(a)));
+  return summaries.slice(0, limit);
 }
 
 function resolveSide(agent: TranscriptProvider, candidates: [NonNullable<TranscriptSideInfo['source']>, ModelSettings][]): TranscriptSideInfo {
@@ -811,24 +1025,6 @@ function safeRequesterSettings(settings: ModelSettings): ModelSettings {
     model: settings.model && /^[\w][\w. ():/-]{0,100}$/.test(settings.model) ? settings.model : undefined,
     effort: settings.effort && /^[a-z][a-z_-]{0,31}$/i.test(settings.effort) ? settings.effort : undefined
   };
-}
-
-async function requestKeysForSession(state: string, provider: TranscriptProvider, sessionId: string) {
-  const keys = new Set<string>();
-  const dir = await fs.realpath(path.join(state, 'requests')).catch(() => undefined);
-  if (!dir || !(await isInside(state, dir))) return keys;
-  const prefix = provider + '-';
-  const entries = await fs.readdir(dir, {withFileTypes: true}).catch(() => []);
-  for (const entry of entries) {
-    if (!entry.isFile() || !entry.name.startsWith(prefix) || !entry.name.endsWith('.done')) continue;
-    const key = normalizedUuid(entry.name.slice(prefix.length, -5));
-    if (!key) continue;
-    try {
-      const receipt = JSON.parse(await fs.readFile(path.join(dir, entry.name), 'utf8'));
-      if (normalizedUuid(receipt?.sessionId) === sessionId) keys.add(key);
-    } catch { /* A receipt may have disappeared or be unreadable. */ }
-  }
-  return keys;
 }
 
 interface ToolReceipt {
@@ -914,9 +1110,14 @@ async function checkedHostFile(root: string, candidate: string): Promise<HostTra
 }
 
 async function readRequesterCalls(agent: TranscriptProvider, provider: TranscriptProvider, file: HostTranscriptFile) {
+  const cacheKey = `${agent}:${provider}:${file.file}`;
+  const cached = requesterCallCache.get(cacheKey);
+  if (cached && cached.mtimeMs === file.mtimeMs && cached.size === file.size) {
+    return cached.calls.map(call => ({...call}));
+  }
   const calls: RequesterCall[] = [];
   const byId = new Map<string, RequesterCall>();
-  const start = Math.max(0, file.size - transcriptReadBytes);
+  const start = Math.max(0, file.size - requesterTailBytes);
   let skipPartial = start > 0;
   let settings: ModelSettings = {};
   let precedingPlannerCall: RequesterCall | undefined;
@@ -968,6 +1169,8 @@ async function readRequesterCalls(agent: TranscriptProvider, provider: Transcrip
     lines.close();
     stream.destroy();
   }
+  if (requesterCallCache.size >= 64) requesterCallCache.delete(requesterCallCache.keys().next().value!);
+  requesterCallCache.set(cacheKey, {mtimeMs: file.mtimeMs, size: file.size, calls: calls.map(call => ({...call}))});
   return calls;
 }
 
@@ -988,7 +1191,8 @@ async function collectAgyHostFiles(root: string) {
 
 async function findRequesterCalls(provider: TranscriptProvider, sessionId: string, roots: ReturnType<typeof defaultRoots>,
   index: BridgeIndex, turnCount: number): Promise<RequesterCall[]> {
-  const keys = await requestKeysForSession(roots.state, provider, sessionId);
+  if (!roots.allowHostTranscriptScan) return [];
+  const keys = new Set(index.requestKeys.get(provider + ':' + sessionId));
   const candidates: RequesterCall[] = [];
   const matches = (call: RequesterCall) => call.sessionId !== undefined
     ? call.sessionId === sessionId : call.requestKey !== undefined && keys.has(call.requestKey);
@@ -1004,15 +1208,17 @@ async function findRequesterCalls(provider: TranscriptProvider, sessionId: strin
   const complete = () => keys.size >= turnCount && completeKeys.size === keys.size;
 
   if (provider === 'codex' && roots.agyHostBrainDir) {
+    let scanned = 0;
     for (const {primary, full} of await collectAgyHostFiles(roots.agyHostBrainDir)) {
       const calls = primary ? await readRequesterCalls('agy', provider, primary) : [];
+      if (primary) scanned++;
       addCalls(calls);
-      if (complete()) break;
+      if (scanned >= requesterFileLimit || complete()) break;
       const found = calls.filter(call => !call.job && matches(call) && call.model && call.effort);
       const foundKeys = new Set(found.map(call => call.requestKey));
       if (full && full.file !== primary?.file && (found.length < turnCount || [...keys].some(key => !foundKeys.has(key)))) {
         addCalls(await readRequesterCalls('agy', provider, full));
-        if (complete()) break;
+        if (++scanned >= requesterFileLimit || complete()) break;
       }
     }
   } else if (provider === 'agy') {
@@ -1022,10 +1228,9 @@ async function findRequesterCalls(provider: TranscriptProvider, sessionId: strin
       if (scanned.has(id) || index.knownIds.has('codex:' + id)) continue;
       const file = await checkedHostFile(item.root, item.file);
       if (!file) continue;
-      const meta = await sniffCodexMeta(file.file).catch(() => undefined);
-      if (!meta || meta.isBridge || meta.isGuardian) continue;
       scanned.add(id);
-      addCalls(await readRequesterCalls('codex', provider, file));
+      const meta = await sniffCodexMeta(file.file).catch(() => undefined);
+      if (meta && !meta.isBridge && !meta.isGuardian) addCalls(await readRequesterCalls('codex', provider, file));
       if (scanned.size >= requesterFileLimit || complete()) break;
     }
   }
@@ -1082,19 +1287,19 @@ function correlateRequesterTurns(turns: RequesterTurn[], calls: RequesterCall[],
 }
 
 async function requesterSettings(agent: TranscriptProvider, conversationId: string | undefined, roots: ReturnType<typeof defaultRoots>): Promise<ModelSettings> {
-  if (typeof conversationId !== 'string' || !uuidPattern.test(conversationId)) return {};
+  if (!roots.allowHostTranscriptScan || typeof conversationId !== 'string' || !uuidPattern.test(conversationId)) return {};
   if (agent === 'codex') {
     const files = await collectCodexFiles(roots.codexDirs);
     for (const item of files) {
       if (item.sessionId.toLowerCase() === conversationId.toLowerCase() && await isInside(item.root, item.file)) {
-        return safeRequesterSettings(await sniffLatestSettings(agent, item.file));
+        return safeRequesterSettings(await sniffLatestSettings(agent, item.file, requesterTailBytes));
       }
     }
   } else if (roots.agyHostBrainDir) {
     const logs = path.join(roots.agyHostBrainDir, conversationId, '.system_generated', 'logs');
     const file = await checkedHostFile(roots.agyHostBrainDir, path.join(logs, 'transcript.jsonl')) ??
       await checkedHostFile(roots.agyHostBrainDir, path.join(logs, 'transcript_full.jsonl'));
-    if (file) return safeRequesterSettings(await sniffLatestSettings(agent, file.file));
+    if (file) return safeRequesterSettings(await sniffLatestSettings(agent, file.file, requesterTailBytes));
   }
   return {};
 }
@@ -1112,14 +1317,42 @@ export async function readTranscript(
   const limit = Math.min(Math.max(1, options.limit ?? 200), 500);
 
   let targetFile: string | undefined;
+  let agyPrimaryFile: string | undefined;
   let isBridge = false;
   const source: 'codex' | 'agy-cli' = provider === 'codex' ? 'codex' : 'agy-cli';
   let stat: {mtimeMs: number; size: number} | undefined;
 
+  const index = await loadBridgeIndex(cfg.state);
+  const active = index.activeBySession.get(key);
+  const livePendingDetail = (): TranscriptDetail | null => {
+    if (!active) return null;
+    const binding = index.bySession.get(key);
+    const requesterAgent: TranscriptProvider = provider === 'codex' ? 'agy' : 'codex';
+    return {
+      provider,
+      source,
+      sessionId,
+      updatedAt: active.startedAt,
+      sizeBytes: 0,
+      cwd: binding?.projectRoot ?? active.projectRoot,
+      model: active.model,
+      effort: active.effort,
+      requester: resolveSide(requesterAgent, [['config', configuredSettings(requesterAgent, cfg.configDefaults)]]),
+      responder: resolveSide(provider, [
+        ['binding', {model: active.model ?? binding?.modelOverride, effort: active.effort ?? binding?.effortOverride}],
+        ['config', configuredSettings(provider, cfg.configDefaults)]
+      ]),
+      running: toRunningInfo(active),
+      totalMessages: 0,
+      truncatedFile: false,
+      messages: []
+    };
+  };
+
   if (provider === 'codex') {
     const files = await collectCodexFiles(cfg.codexDirs);
     const match = files.find(f => f.sessionId.toLowerCase() === sessionId.toLowerCase());
-    if (!match) return null;
+    if (!match) return livePendingDetail();
     if (!(await isInside(match.root, match.file))) throw Error('unsafe_path');
     const meta = await sniffCodexMeta(match.file);
     if (meta.isGuardian) return null;
@@ -1129,15 +1362,23 @@ export async function readTranscript(
   } else {
     const candidate = path.join(cfg.agyCliBrainDir, sessionId, '.system_generated', 'logs', 'transcript.jsonl');
     const s = await fs.stat(candidate).catch(() => null);
-    if (!s?.isFile() || !(await isInside(cfg.agyCliBrainDir, candidate))) return null;
+    if (!s?.isFile() || !(await isInside(cfg.agyCliBrainDir, candidate))) return livePendingDetail();
+    agyPrimaryFile = candidate;
     const full = await checkedHostFile(path.dirname(candidate), path.join(path.dirname(candidate),'transcript_full.jsonl'));
     targetFile = full?.file ?? candidate;
     if (!(await isInside(cfg.agyCliBrainDir,targetFile))) throw Error('unsafe_path');
     stat = full ?? {mtimeMs: s.mtimeMs, size: s.size};
   }
 
-  const index = await loadBridgeIndex(cfg.state);
   if (provider === 'codex' && !index.knownIds.has(key) && !isBridge) return null;
+  if (provider === 'agy' && !index.knownIds.has(key)) {
+    const meta = await sniffAgyMeta(agyPrimaryFile!);
+    isBridge = meta.isBridge;
+    if (!meta.hasUserInput && targetFile !== agyPrimaryFile) {
+      isBridge = (await sniffAgyMeta(targetFile)).isBridge;
+    }
+    if (!isBridge) return null;
+  }
   const truncatedFile = stat.size > transcriptReadBytes;
   const stream = createReadStream(targetFile, {
     encoding: 'utf8',
@@ -1146,6 +1387,10 @@ export async function readTranscript(
   const rl = createInterface({input: stream, crlfDelay: Infinity});
 
   const messages: TranscriptMessage[] = [];
+  const pushMessage = (message: TranscriptMessage) => {
+    messages.push(message);
+    if (messages.length >= limit * 2) messages.splice(0, messages.length - limit);
+  };
   const requesterTurns: RequesterTurn[] = [];
   const tokenUsage = transcriptUsageTracker(provider, cfg.modelContextWindows);
   let cwd: string | undefined, model: string | undefined, effort: string | undefined;
@@ -1198,10 +1443,8 @@ export async function readTranscript(
               const rawSys = extractText(p.content).trim();
               if (!rawSys) continue;
               totalMessages++;
-              if (messages.length < limit) {
-                const {text, truncated} = clip(rawSys, 6000);
-                messages.push({index: totalMessages, role: 'system', timestamp: event.timestamp, effort: turnEffort, text, truncated});
-              }
+              const {text, truncated} = clip(rawSys, 6000);
+              pushMessage({index: totalMessages, role: 'system', timestamp: event.timestamp, effort: turnEffort, text, truncated});
               continue;
             }
             const raw = extractText(p.content).trim();
@@ -1212,39 +1455,31 @@ export async function readTranscript(
               if (parsed.role === 'system' && !includeSystem) continue;
               totalMessages++;
               if (parsed.role === 'user') requesterTurns.push({index: totalMessages, timestamp: timestampMs(event.timestamp)});
-              if (messages.length < limit) {
-                const {text, truncated} = clip(parsed.text);
-                messages.push({
-                  index: totalMessages, role: parsed.role, timestamp: event.timestamp, model, effort: turnEffort, text,
-                  ...(Object.keys(parsed.meta).length ? {meta: parsed.meta} : {}), truncated
-                });
-              }
+              const {text, truncated} = clip(parsed.text);
+              pushMessage({
+                index: totalMessages, role: parsed.role, timestamp: event.timestamp, model, effort: turnEffort, text,
+                ...(Object.keys(parsed.meta).length ? {meta: parsed.meta} : {}), truncated
+              });
             } else {
               const outcome = parseBridgeOutcome(raw);
               totalMessages++;
-              if (messages.length < limit) {
-                const text = outcome.text, truncated = false;
-                pendingAssistant = {
-                  index: totalMessages, role: 'assistant', timestamp: event.timestamp, model, effort: turnEffort, text,
-                  ...(outcome.meta ? {meta: outcome.meta} : {}), truncated
-                };
-                messages.push(pendingAssistant);
-              }
+              const text = outcome.text, truncated = false;
+              pendingAssistant = {
+                index: totalMessages, role: 'assistant', timestamp: event.timestamp, model, effort: turnEffort, text,
+                ...(outcome.meta ? {meta: outcome.meta} : {}), truncated
+              };
+              pushMessage(pendingAssistant);
             }
           } else if (includeTools && (p.type === 'custom_tool_call' || p.type === 'function_call')) {
             totalMessages++;
-            if (messages.length < limit) {
-              const rawInput = typeof p.input === 'string' ? p.input : typeof p.arguments === 'string' ? p.arguments : JSON.stringify(p.input ?? p.arguments ?? '', null, 2);
-              const {text, truncated} = clip(rawInput, 4000);
-              messages.push({index: totalMessages, role: 'tool', timestamp: event.timestamp, effort: turnEffort, toolName: String(p.name ?? 'tool'), text, truncated});
-            }
+            const rawInput = typeof p.input === 'string' ? p.input : typeof p.arguments === 'string' ? p.arguments : JSON.stringify(p.input ?? p.arguments ?? '', null, 2);
+            const {text, truncated} = clip(rawInput, 4000);
+            pushMessage({index: totalMessages, role: 'tool', timestamp: event.timestamp, effort: turnEffort, toolName: String(p.name ?? 'tool'), text, truncated});
           } else if (includeTools && (p.type === 'custom_tool_call_output' || p.type === 'function_call_output')) {
             totalMessages++;
-            if (messages.length < limit) {
-              const rawOut = typeof p.output === 'string' ? p.output : JSON.stringify(p.output ?? '', null, 2);
-              const {text, truncated} = clip(rawOut, 4000);
-              messages.push({index: totalMessages, role: 'tool', timestamp: event.timestamp, effort: turnEffort, toolName: 'tool_output', text, truncated});
-            }
+            const rawOut = typeof p.output === 'string' ? p.output : JSON.stringify(p.output ?? '', null, 2);
+            const {text, truncated} = clip(rawOut, 4000);
+            pushMessage({index: totalMessages, role: 'tool', timestamp: event.timestamp, effort: turnEffort, toolName: 'tool_output', text, truncated});
           }
         }
       } else {
@@ -1259,13 +1494,11 @@ export async function readTranscript(
           if (parsed.role === 'system' && !includeSystem) continue;
           totalMessages++;
           if (parsed.role === 'user') requesterTurns.push({index: totalMessages, timestamp: timestampMs(event.created_at)});
-          if (messages.length < limit) {
-            const {text, truncated} = clip(parsed.text);
-            messages.push({
-              index: totalMessages, role: parsed.role, timestamp: event.created_at, text,
-              ...(Object.keys(parsed.meta).length ? {meta: parsed.meta} : {}), truncated
-            });
-          }
+          const {text, truncated} = clip(parsed.text);
+          pushMessage({
+            index: totalMessages, role: parsed.role, timestamp: event.created_at, text,
+            ...(Object.keys(parsed.meta).length ? {meta: parsed.meta} : {}), truncated
+          });
         } else if (event.type === 'PLANNER_RESPONSE') {
           const settings = eventSettings(provider, event);
           model = settings.model ?? model;
@@ -1276,8 +1509,9 @@ export async function readTranscript(
             ? {input: event.input_tokens, cached: event.cache_read_tokens, output: event.output_tokens}
             : undefined;
           const toolCalls = Array.isArray(event.tool_calls) ? event.tool_calls : [];
+          const nonFinishTools = toolCalls.filter((tc: any) => tc?.name !== 'finish');
 
-          if (!rawBody || toolCalls.length) previousAnswer = undefined;
+          if (!rawBody || nonFinishTools.length) previousAnswer = undefined;
           if (rawBody) {
             const outcome = parseBridgeOutcome(rawBody);
             const meta: TranscriptMessageMeta = {
@@ -1287,36 +1521,30 @@ export async function readTranscript(
               ...(tokens ? {tokens} : {})
             };
             totalMessages++;
-            if (messages.length < limit) {
-              const text = outcome.text, truncated = false;
-              messages.push({
-                index: totalMessages, role: 'assistant', timestamp: event.created_at, model: event.model, effort: settings.effort, text,
-                ...(Object.keys(meta).length ? {meta} : {}), truncated
-              });
-            }
+            const text = outcome.text, truncated = false;
+            pushMessage({
+              index: totalMessages, role: 'assistant', timestamp: event.created_at, model: event.model, effort: settings.effort, text,
+              ...(Object.keys(meta).length ? {meta} : {}), truncated
+            });
           }
-          if (rawBody && !toolCalls.length && (!afterNudge || previousAnswer?.raw !== rawBody || previousAnswer.model !== event.model)) previousAnswer = {raw:rawBody,index:totalMessages,model:event.model};
+          if (rawBody && !nonFinishTools.length && (!afterNudge || previousAnswer?.raw !== rawBody || previousAnswer.model !== event.model)) previousAnswer = {raw:rawBody,index:totalMessages,model:event.model};
           afterNudge = false;
           if (includeTools && toolCalls.length) {
             for (const tc of toolCalls) {
               totalMessages++;
-              if (messages.length < limit) {
-                const name = String(tc?.name ?? tc?.tool ?? 'tool');
-                const argsText = tc?.arguments ?? tc?.args ?? tc?.input ?? tc;
-                const formatted = typeof argsText === 'string' ? argsText : JSON.stringify(argsText, null, 2);
-                const {text, truncated} = clip(formatted, 4000);
-                messages.push({index: totalMessages, role: 'tool', timestamp: event.created_at, effort: settings.effort, toolName: name, text, truncated});
-              }
+              const name = String(tc?.name ?? tc?.tool ?? 'tool');
+              const argsText = tc?.arguments ?? tc?.args ?? tc?.input ?? tc;
+              const formatted = typeof argsText === 'string' ? argsText : JSON.stringify(argsText, null, 2);
+              const {text, truncated} = clip(formatted, 4000);
+              pushMessage({index: totalMessages, role: 'tool', timestamp: event.created_at, effort: settings.effort, toolName: name, text, truncated});
             }
           }
         } else if (includeTools && event.type === 'GENERIC') {
           const raw = extractText(event.content).trim();
           if (!raw) continue;
           totalMessages++;
-          if (messages.length < limit) {
-            const {text, truncated} = clip(raw, 4000);
-            messages.push({index: totalMessages, role: 'tool', timestamp: event.created_at, toolName: String(event.source ?? 'tool_output'), text, truncated});
-          }
+          const {text, truncated} = clip(raw, 4000);
+          pushMessage({index: totalMessages, role: 'tool', timestamp: event.created_at, toolName: String(event.source ?? 'tool_output'), text, truncated});
         }
       }
     }
@@ -1324,6 +1552,8 @@ export async function readTranscript(
     rl.close();
     stream.destroy();
   }
+  if (messages.length > limit) messages.splice(0, messages.length - limit);
+  const truncatedMessages = totalMessages > messages.length;
 
   // Usage includes earlier turns even when only recent messages are rendered.
   if (truncatedFile) await trackFullTranscriptUsage(targetFile, stat.size, tokenUsage.record);
@@ -1373,8 +1603,10 @@ export async function readTranscript(
     requester,
     responder,
     ...(usage ? {usage} : {}),
+    ...(active ? {running: toRunningInfo(active)} : {}),
     totalMessages,
     truncatedFile,
+    ...(truncatedMessages ? {truncatedMessages: true} : {}),
     messages
   };
 }

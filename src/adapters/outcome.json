@@ -11,12 +11,15 @@
       ]
     },
     "answer": {
-      "description": "Complete answer for the transcript, including findings and evidence.",
+      "description": "Complete answer with findings and file evidence.",
       "type": "string"
     },
     "summary": {
-      "type": "string",
-      "description": "Concise handoff to the host. Preserve decisions, requested deliverables, blockers and next actions. For a short answer reuse the answer."
+      "description": "Optional concise handoff only when answer is long; set to null when answer is already concise or ephemeral.",
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "testsRun": {
       "type": "array",

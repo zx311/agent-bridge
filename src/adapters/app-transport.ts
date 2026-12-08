@@ -23,7 +23,12 @@ export class AppTransport {
 
   constructor(exe: string, args: string[], cwd: string, env: NodeJS.ProcessEnv) {
     this.child = spawn(exe,args,{cwd,env,windowsHide:true,shell:false,detached:process.platform !== 'win32',stdio:'pipe'});
-    this.exited = new Promise(resolve => this.child.once('close',() => resolve()));
+    this.exited = new Promise(resolve => {
+      let done = false;
+      const finish = () => { if (!done) { done = true; resolve(); } };
+      this.child.once('close', finish);
+      this.child.once('error', finish);
+    });
     const fail = () => this.invalidate(Error('app_server_disconnected'));
     this.child.once('error',fail);
     this.child.once('close',fail);
@@ -82,14 +87,14 @@ export class AppTransport {
     });
   }
 
-  private invalidate(error: Error) {
+  private invalidate(error: Error, graceMs = 0) {
     if (this.dead) return;
     this.dead = true;
     clearTimeout(this.idle);
     for (const item of this.pending.values()) item.reject(error);
     this.pending.clear();
     this.onFailure?.(error);
-    void this.close().catch(() => {});
+    void this.close(graceMs).catch(() => {});
   }
 
   async bounded<T>(deadline: number, signal: AbortSignal | undefined, work: () => Promise<T>, interrupt?: () => void): Promise<T> {
@@ -100,8 +105,16 @@ export class AppTransport {
       throw Error(signal?.aborted ? 'cancelled' : 'timed_out');
     }
     let timer: NodeJS.Timeout;
+    let closeGraceMs = 0;
     const stop = (reason: string) => {
-      try {interrupt?.();} finally {this.invalidate(Error(reason));}
+      try {
+        if (interrupt && !this.dead && this.child.stdin.writable) {
+          closeGraceMs = 200;
+          interrupt();
+        }
+      } finally {
+        this.invalidate(Error(reason), closeGraceMs);
+      }
     };
     const cancel = () => stop('cancelled');
     const failure = new Promise<never>((_,reject) => {this.onFailure = reject;});
@@ -110,7 +123,7 @@ export class AppTransport {
       signal?.addEventListener('abort',cancel,{once:true});
       return await Promise.race([failure,work()]);
     } catch (error) {
-      await this.close();
+      await this.close(closeGraceMs);
       throw error;
     } finally {
       clearTimeout(timer!);
@@ -124,7 +137,7 @@ export class AppTransport {
     clearTimeout(this.idle);
     if (!this.dead) this.idle = setTimeout(() => {void this.close().catch(() => {});},idleMs).unref();
   }
-  close(): Promise<void> {
+  close(graceMs = 0): Promise<void> {
     if (!this.closing) {
       this.dead = true;
       clearTimeout(this.idle);
@@ -132,7 +145,22 @@ export class AppTransport {
       for (const item of this.pending.values()) item.reject(reason);
       this.pending.clear();
       this.onFailure?.(reason);
-      this.closing = terminateTree(this.child).then(() => this.exited).catch(() => {this.child.kill(); throw Error('cleanup_failed');});
+      this.closing = (async () => {
+        if (graceMs > 0 && this.child.exitCode === null && this.child.signalCode === null) {
+          await Promise.race([this.exited, new Promise<void>(resolve => setTimeout(resolve, graceMs))]);
+        }
+        try {
+          await terminateTree(this.child);
+        } catch {
+          try { this.child.kill(); } catch {}
+          throw Error('cleanup_failed');
+        } finally {
+          try { this.child.stdin.destroy(); } catch {}
+          try { this.child.stdout.destroy(); } catch {}
+          try { this.child.stderr.destroy(); } catch {}
+        }
+        await Promise.race([this.exited, new Promise<void>(resolve => setTimeout(resolve, 1500))]);
+      })();
     }
     return this.closing;
   }

@@ -4,11 +4,13 @@ import path from 'node:path';
 import os from 'node:os';
 import * as fs from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
+import {randomUUID} from 'node:crypto';
 import {AppServerAdapter} from '../src/adapters/codex-app-server.ts';
 import {AppTransport} from '../src/adapters/app-transport.ts';
 import {selectAdapter} from '../src/adapters/select.ts';
 import {delegate,session} from '../src/bridge.ts';
 import {configureAppServerHome, loadConfig, saveConfig} from '../src/config.ts';
+import {authenticateAppServerHome} from '../src/app-server-setup.ts';
 
 async function setup(t,write = false,readiness = 'ready') {
   const cwd = await fs.mkdtemp(path.join(os.tmpdir(),'app-server-test-'));
@@ -29,9 +31,10 @@ async function setup(t,write = false,readiness = 'ready') {
   });
   t.after(async () => {await app.close(); await fs.rm(cwd,{recursive:true,force:true});});
   const deadline = () => Date.now()+8000;
+  const conversationId = randomUUID();
   const runtime = {config:{adapter:'app-server'},state:path.join(cwd,'state'),adapter:app};
-  const ask = (options = {},signal?) => delegate({mode:'analyze',input:'read',conversationId:'a',projectDir:cwd,...options},signal,runtime);
-  return {cwd,app,ask,runtime,transports,deadline};
+  const ask = (options = {},signal?) => delegate({mode:'analyze',input:'read',conversationId,projectDir:cwd,...options},signal,runtime);
+  return {cwd,app,ask,conversationId,runtime,transports,deadline};
 }
 
 test('app-server setup saves an external home only after ChatGPT login',async t => {
@@ -54,18 +57,117 @@ test('app-server setup saves an external home only after ChatGPT login',async t 
   assert.deepEqual(configured,{...initial,adapter:'auto',appServerHome:await fs.realpath(home)});
   assert.deepEqual(await configureAppServerHome(repo,path.join(base,'unused'),login,configFile),configured);
 
-  const trust = '[projects.'+JSON.stringify(repo)+']\ntrust_level = "trusted"\n';
+  const trust = '[projects.'+JSON.stringify(repo)+']\ntrust_level = "trusted"\n\n[windows]\nsandbox = "elevated"\n';
   const toml = path.join(home,'config.toml');
   await fs.writeFile(toml,trust);
   assert.deepEqual(await configureAppServerHome(repo,home,async dir => {
     assert.equal(dir,await fs.realpath(home));
   },configFile),configured);
 
-  await fs.writeFile(toml,trust+'[mcp_servers.fixture]\ncommand = "fixture"\n');
+  await fs.writeFile(toml,'[windows]\nsandbox = "none"\n');
   const unexpectedLogin = async () => assert.fail('invalid home passed to login');
+  await assert.rejects(configureAppServerHome(repo,home,unexpectedLogin,configFile),/app_server_isolation_unavailable/);
+  await fs.writeFile(toml,trust+'[mcp_servers.fixture]\ncommand = "fixture"\n');
   await assert.rejects(configureAppServerHome(repo,home,unexpectedLogin,configFile),/app_server_isolation_unavailable/);
   await saveConfig({...configured,appServerHome:repo},configFile);
   await assert.rejects(configureAppServerHome(repo,home,unexpectedLogin,configFile),/invalid_app_server_home/);
+});
+
+test('app-server home setup honors the configured login mode and platform',async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(),'app-home-auth-'));
+  t.after(() => fs.rm(home,{recursive:true,force:true}));
+  const codex = path.join(home,'codex.exe');
+  await fs.writeFile(codex,'mock');
+  const calls: string[][] = [];
+  let loginExit = 1;
+  let auth = 'Logged in using an API key';
+  const options = {
+    platform:'linux' as const,
+    invoke:async (_exe, args, _input, cwd, env) => {
+      assert.equal(cwd,home);
+      assert.equal(env.CODEX_HOME,home);
+      calls.push(args);
+      if (args[1] === 'status') return {exitCode:0,stdout:auth,stderr:'',reason:''};
+      if (loginExit === 0) auth = 'Logged in using ChatGPT';
+      return {exitCode:loginExit,stdout:'',stderr:'',reason:''};
+    },
+    connect:() => assert.fail('sandbox setup is Windows-only')
+  };
+  await authenticateAppServerHome(home,{codex,codexAuthMode:'any'},options);
+  assert.deepEqual(calls.splice(0),[['login','status']]);
+  await assert.rejects(authenticateAppServerHome(home,{codex},options),{message:'chatgpt_login_required'});
+  assert.deepEqual(calls.splice(0),[['login','status'],['login']]);
+  loginExit = 0;
+  await authenticateAppServerHome(home,{codex,codexAuthMode:'chatgpt'},options);
+  assert.deepEqual(calls,[['login','status'],['login'],['login','status']]);
+});
+
+test('Windows app-server home setup checks readiness, waits for completion and closes its transport',async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(),'app-home-sandbox-'));
+  t.after(() => fs.rm(home,{recursive:true,force:true}));
+  const codex = path.join(home,'codex.exe');
+  await fs.writeFile(codex,'mock');
+  const script = fileURLToPath(new URL('./fixtures/app-server.cjs',import.meta.url));
+  const cases = [
+    {status:'ready'},
+    {status:'notConfigured'},
+    {status:'updateRequired'},
+    {status:'notConfigured',result:'refused',error:'windows_sandbox_setup_failed'},
+    {status:'notConfigured',result:'failed',error:'windows_sandbox_setup_failed'},
+    {status:'notConfigured',result:'wait',error:'windows_sandbox_setup_failed'},
+    {status:'notConfigured',result:'still-unready',error:'windows_sandbox_readiness_unavailable'},
+    {status:'unrecognized',error:'windows_sandbox_readiness_unavailable'}
+  ];
+  for (const {status,result,error} of cases) {
+    await t.test(status + (result ? '/' + result : ''),async () => {
+      const controller = new AbortController();
+      const setupHomes: string[] = [];
+      const requests: string[] = [];
+      const needsSetup = status === 'notConfigured' || status === 'updateRequired';
+      const stdio = status !== 'updateRequired';
+      let client: AppTransport | undefined;
+      const auth = authenticateAppServerHome(home,{codex,codexAuthMode:'any'},{
+        platform:'win32',signal:controller.signal,
+        invoke:async (_exe,args) => {
+          if (args[0] === 'login') assert.deepEqual(args,['login','status']);
+          else assert.deepEqual(args,['app-server','--help']);
+          return {exitCode:0,reason:'',stderr:'',stdout:args[0] === 'login' ? 'Logged in using an API key' : stdio ? '--stdio' : 'stdio://'};
+        },
+        onSandboxSetup:dir => setupHomes.push(dir),
+        connect:(_exe,args,cwd,env) => {
+          assert.deepEqual(args.slice(0,stdio ? 2 : 3),stdio ? ['app-server','--stdio'] : ['app-server','--listen','stdio://']);
+          assert.ok(args.includes('windows.sandbox="elevated"'));
+          assert.ok(args.includes('agents.enabled=false'));
+          assert.equal(env.CODEX_HOME,home);
+          assert.equal(cwd,home);
+          client = new AppTransport(process.execPath,[script,status,result ?? ''],cwd,env);
+          const peer = client.child;
+          const exited = new Promise<void>(resolve => peer.once('close',() => resolve()));
+          const close = client.close.bind(client);
+          client.close = async () => {
+            peer.stdin.end();
+            await exited;
+            await close();
+          };
+          const request = client.request.bind(client);
+          client.request = async (method,params) => {
+            requests.push(method);
+            const response = await request(method,params);
+            if (method === 'windowsSandbox/setupStart' && result === 'wait') controller.abort();
+            return response;
+          };
+          return client;
+        }
+      });
+      if (error) await assert.rejects(auth,{message:error});
+      else await auth;
+      assert.deepEqual(setupHomes,needsSetup ? [home] : []);
+      assert.deepEqual(requests,['initialize','windowsSandbox/readiness',
+        ...(needsSetup ? ['windowsSandbox/setupStart'] : []),
+        ...(needsSetup && (!result || result === 'still-unready') ? ['windowsSandbox/readiness'] : [])]);
+      assert.equal(client?.dead,true);
+    });
+  }
 });
 
 test('app-server fork and token events preserve the main thread; reuse, idle expiry, restart',async t => {
@@ -79,7 +181,7 @@ test('app-server fork and token events preserve the main thread; reuse, idle exp
   const fork = await f.ask({mode:'review',fork:true});
   assert.equal(fork.forkedFrom,first.sessionId);
   assert.notEqual(fork.sessionId,first.sessionId);
-  const state = await session({action:'status',conversationId:'a',projectDir:f.cwd},f.runtime);
+  const state = await session({action:'status',conversationId:f.conversationId,projectDir:f.cwd},f.runtime);
   assert.equal(state.bindings[0].sessionId,first.sessionId);
   assert.equal(state.bindings[0].turns,2);
   assert.equal(f.transports.length,1);
@@ -148,7 +250,7 @@ test('Windows app-server stops before dispatch when sandbox setup is required', 
   const exec = {name:'exec',prepare:async () => assert.fail('sandbox setup failure triggered exec fallback'),
     execute:async () => assert.fail('sandbox setup failure dispatched')};
   const runtime = {...f.runtime,adapter:undefined,config:{adapter:'auto'},adapters:{app:f.app,exec}};
-  const result = await delegate({input:'write',projectDir:f.cwd,mode:'implement',allowWrite:true,writeTarget:'workspace'},undefined,runtime);
+  const result = await delegate({input:'write',conversationId:f.conversationId,projectDir:f.cwd,mode:'implement',allowWrite:true,writeTarget:'workspace'},undefined,runtime);
   assert.equal(result.status,'windows_sandbox_setup_required');
   assert.equal(result.dispatched,false);
   assert.equal(result.sessionId,undefined);
@@ -180,7 +282,7 @@ test('delegate auto routing never replays a submitted turn and can recover a pre
     return {status:'ok',sessionId:'12345678-1234-1234-1234-123456789abc'};
   }};
   const runtime = {...f.runtime,adapter:undefined,config:{adapter:'auto'},adapters:{app:f.app,exec}};
-  const req = {input:'disconnect-now',projectDir:f.cwd};
+  const req = {input:'disconnect-now',conversationId:f.conversationId,projectDir:f.cwd};
   const lost = await delegate(req,undefined,runtime);
   assert.equal(lost.status,'app_server_disconnected');
   assert.equal(executions,0);
@@ -201,7 +303,7 @@ test('auto resumes a Codex binding only through an adapter in its original store
   }};
   const unavailable = {name:'app-server',prepare:async () => {throw Error('app_server_isolation_unavailable');},
     execute:async () => assert.fail('unavailable server dispatched')};
-  const request = {input:'read',projectDir:f.cwd};
+  const request = {input:'read',conversationId:f.conversationId,projectDir:f.cwd};
   const runtime = {state:f.runtime.state,adapters:{app:unavailable,exec}};
   const first = await delegate(request,undefined,{...runtime,config:{adapter:'exec'}});
   assert.equal(first.sessionId,id);
@@ -211,7 +313,7 @@ test('auto resumes a Codex binding only through an adapter in its original store
   assert.equal(resumed.sessionId,id);
   assert.equal(resumed.resumed,true);
 
-  const independent = {...request,conversationId:'separate-store'};
+  const independent = {...request,conversationId:randomUUID()};
   const appRuntime = {...runtime,config,adapters:{app:f.app,exec}};
   const separate = await delegate(independent,undefined,appRuntime);
   assert.equal(separate.adapter,'app-server');
@@ -226,19 +328,26 @@ test('auto resumes a Codex binding only through an adapter in its original store
     .bindings[0].sessionId,separate.sessionId);
 });
 
-test('CLI project trust entries preserve default workspace binding while executable layers still block',async t => {
+test('CLI project trust entries preserve workspace binding while executable layers still block',async t => {
   const f = await setup(t,true);
-  const exec = {name:'exec',execute:async () => assert.fail('default app-server binding moved to exec')};
+  const exec = {name:'exec',execute:async () => assert.fail('app-server binding moved to exec')};
   const config = {adapter:'auto',appServerHome:f.cwd};
   const runtime = {...f.runtime,adapter:undefined,config,adapters:{app:f.app,exec}};
-  const request = {input:'write',projectDir:f.cwd,mode:'implement',allowWrite:true,writeTarget:'workspace'};
+  const request = {input:'write',conversationId:f.conversationId,projectDir:f.cwd,mode:'implement',allowWrite:true,writeTarget:'workspace'};
   const first = await delegate(request,undefined,runtime);
   assert.equal(first.status,'ok');
-  assert.equal(first.conversationId,'__project_default__');
+  assert.equal(first.conversationId,f.conversationId);
   const configFile = path.join(f.cwd,'config.toml');
+  for (const empty of ['', '\uFEFF  \r\n']) {
+    await fs.writeFile(configFile, empty);
+    await f.app.close();
+    const okEmpty = await delegate(request,undefined,runtime);
+    assert.equal(okEmpty.status,'ok');
+    assert.equal(okEmpty.adapter,'app-server');
+  }
   const trust = "[projects.'"+f.cwd.replace(/\\/g,'\\\\')+"']\r\ntrust_level = \"trusted\"\r\n\r\n"+
-    '[projects.'+JSON.stringify(path.join(f.cwd,'other'))+']\r\ntrust_level = "untrusted"\r\n';
-  await fs.writeFile(configFile,trust);
+    '[projects.'+JSON.stringify(path.join(f.cwd,'other'))+']\r\ntrust_level = "untrusted"\r\n\r\n[windows]\r\nsandbox = "elevated"\r\n';
+  await fs.writeFile(configFile,'\uFEFF'+trust);
   await f.app.close();
   const resumed = await delegate(request,undefined,runtime);
   assert.equal(resumed.status,'ok');
@@ -246,8 +355,16 @@ test('CLI project trust entries preserve default workspace binding while executa
   assert.equal(resumed.resumed,true);
   assert.equal(resumed.sessionId,first.sessionId);
 
+  await fs.writeFile(configFile,"[windows]\nsandbox = 'unelevated'\n");
+  await f.app.close();
+  const unelevated = await delegate(request,undefined,runtime);
+  assert.equal(unelevated.status,'ok');
+  assert.equal(unelevated.adapter,'app-server');
+  assert.equal(unelevated.sessionId,first.sessionId);
+
   for (const toml of [trust+'[mcp_servers.fixture]\ncommand = "fixture"\n',
-    trust+'other = true\n','[projects."relative"]\ntrust_level = "trusted"\n']) {
+    trust+'other = true\n','[projects."relative"]\ntrust_level = "trusted"\n',
+    '[windows]\nsandbox = "none"\n','[windows]\nother = true\n']) {
     await fs.writeFile(configFile,toml);
     const blocked = await delegate(request,undefined,runtime);
     assert.equal(blocked.status,'app_server_isolation_unavailable');
@@ -263,6 +380,6 @@ test('CLI project trust entries preserve default workspace binding while executa
     assert.equal(blocked.dispatched,false);
     await fs.unlink(file);
   }
-  const binding = await session({action:'status',projectDir:f.cwd,scope:'rw-workspace'},runtime);
+  const binding = await session({action:'status',conversationId:f.conversationId,projectDir:f.cwd,scope:'rw-workspace'},runtime);
   assert.equal(binding.bindings[0].sessionId,first.sessionId);
 });

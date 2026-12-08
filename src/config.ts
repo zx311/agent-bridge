@@ -9,13 +9,21 @@ import {bridgeConfig} from '../launcher.mjs';
 
 const defaultConfig = () => bridgeConfig(path.resolve(fileURLToPath(new URL('..', import.meta.url))));
 
+export type CodexAuthMode = 'chatgpt' | 'any';
+export type AutoOpenDashboard = 'off' | 'link' | 'browser';
+export type AgyAdapterStrategy = 'print' | 'acp' | 'auto';
+
 export interface Config {
   adapter?: AdapterStrategy;
+  agyAdapter?: AgyAdapterStrategy;
   codex?: string;
   agy?: string;
   agyModel?: string | null;
   agyEffort?: string | null;
   appServerHome?: string;
+  codexAuthMode?: CodexAuthMode;
+  autoOpenDashboard?: AutoOpenDashboard;
+  allowHostTranscriptScan?: boolean;
   defaultModel?: string | null;
   defaultEffort?: string | null;
   projectInstructions?: 'paths' | 'off';
@@ -24,13 +32,18 @@ export interface Config {
 export function validateConfigObject(config: unknown): Config {
   if (!config || typeof config !== 'object' || Array.isArray(config)) throw Error('invalid_config');
   const c = config as Record<string, unknown>;
-  const allowed = ['adapter','codex','agy','agyModel','agyEffort','appServerHome','defaultModel','defaultEffort',
-    'projectInstructions','sharedInstructionsEnabled'];
+  const allowed = ['adapter','agyAdapter','codex','agy','agyModel','agyEffort','appServerHome',
+    'codexAuthMode','autoOpenDashboard','allowHostTranscriptScan',
+    'defaultModel','defaultEffort','projectInstructions','sharedInstructionsEnabled'];
   if (Object.keys(c).some(key => !allowed.includes(key))) throw Error('invalid_config');
   if ((c.codex !== undefined && typeof c.codex !== 'string') ||
       (c.agy !== undefined && typeof c.agy !== 'string') ||
       (c.appServerHome !== undefined && c.appServerHome !== '' && (typeof c.appServerHome !== 'string' || !path.isAbsolute(c.appServerHome))) ||
       (c.adapter !== undefined && !['exec','app-server','auto'].includes(String(c.adapter))) ||
+      (c.agyAdapter !== undefined && !['print','acp','auto'].includes(String(c.agyAdapter))) ||
+      (c.codexAuthMode !== undefined && !['chatgpt','any'].includes(String(c.codexAuthMode))) ||
+      (c.autoOpenDashboard !== undefined && !['off','link','browser'].includes(String(c.autoOpenDashboard))) ||
+      (c.allowHostTranscriptScan !== undefined && typeof c.allowHostTranscriptScan !== 'boolean') ||
       (c.projectInstructions !== undefined && c.projectInstructions !== 'paths' && c.projectInstructions !== 'off') ||
       (c.sharedInstructionsEnabled !== undefined && typeof c.sharedInstructionsEnabled !== 'boolean')) throw Error('invalid_config');
   for (const [key, pattern] of [['defaultModel', /^[\w][\w. ()-]{0,100}$/], ['agyModel', /^[\w][\w. ()-]{0,100}$/],
@@ -56,7 +69,13 @@ export async function saveConfig(config: Config, file: string | URL = defaultCon
   const temp = destPath + '.' + randomUUID() + '.tmp';
   try {
     await fs.writeFile(temp, JSON.stringify(clean, null, 2) + '\n', {flag: 'wx', mode: 0o600});
-    await fs.rename(temp, destPath);
+    for (let attempt = 0; ; attempt++) {
+      try { await fs.rename(temp, destPath); break; }
+      catch (error) {
+        if (process.platform !== 'win32' || attempt >= 3 || !['EPERM','EACCES','EBUSY'].includes(error.code)) throw error;
+        await new Promise(resolve => setTimeout(resolve, 15 * (attempt + 1)));
+      }
+    }
   } finally {
     await fs.rm(temp, {force: true});
   }

@@ -4,12 +4,27 @@ const {randomUUID} = require('node:crypto');
 const emit = message => process.stdout.write(JSON.stringify(message)+'\n');
 const event = (method,params) => emit({method,params});
 let threadId,turnId,rawEvents;
+let sandboxStatus = process.argv[2] || 'ready';
+const sandboxResult = process.argv[3];
+let initialized = false;
 readline.createInterface({input:process.stdin}).on('line',line => {
   const {id,method,params} = JSON.parse(line);
   const reply = result => emit({id,result});
   if (method === 'initialize') return reply({userAgent:'offline fixture'});
+  if (method === 'initialized') { initialized = true; return; }
   if (method === 'account/read') return reply({account:{type:'chatgpt'}});
-  if (method === 'windowsSandbox/readiness') return reply({status:process.argv[2] || 'ready'});
+  if (method === 'windowsSandbox/readiness' && initialized) return reply({status:sandboxStatus});
+  if (method === 'windowsSandbox/setupStart') {
+    if (!initialized || params?.mode !== 'elevated' || params.cwd !== process.env.CODEX_HOME || sandboxResult === 'refused') {
+      return reply({started:false});
+    }
+    if (sandboxResult !== 'wait') {
+      const success = sandboxResult !== 'failed';
+      if (success && sandboxResult !== 'still-unready') sandboxStatus = 'ready';
+      event('windowsSandbox/setupCompleted',{success});
+    }
+    return reply({started:true});
+  }
   if (method === 'mcpServerStatus/list') return reply({data:[],nextCursor:null});
   if (['thread/start','thread/resume','thread/fork'].includes(method)) {
     threadId = method === 'thread/resume' ? params.threadId : randomUUID();

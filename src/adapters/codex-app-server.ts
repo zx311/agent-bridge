@@ -9,6 +9,7 @@ import {hasBlockingCodexConfig} from '../codex-home.ts';
 import type {CodexAdapter, ExecRequest} from './types.ts';
 
 const schema = JSON.parse(await fs.readFile(new URL('./outcome.json',import.meta.url),'utf8'));
+const bridgeVersion = JSON.parse(await fs.readFile(new URL('../../package.json',import.meta.url),'utf8')).version;
 const uuid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
 const isolation = () => Error('app_server_isolation_unavailable');
 const samePath = (left, right) => typeof left === 'string' && path.isAbsolute(left) && !path.relative(left,right);
@@ -46,17 +47,19 @@ export class AppServerAdapter implements CodexAdapter {
   private exe: string;
   private write: boolean;
   private home: string;
+  private authMode: 'chatgpt' | 'any';
   private idleMs: number;
   private helper: typeof run;
   private connect: (exe: string, args: string[], cwd: string, env: NodeJS.ProcessEnv) => AppTransport;
   private client?: AppTransport;
   private flags?: {ignoreConfig:boolean; ignoreRules:boolean; stdio:boolean};
   constructor(exe: string, write: boolean, options: {
-    home?: string; idleMs?: number; probe?: typeof run; connect?: AppServerAdapter['connect']
+    home?: string; authMode?: 'chatgpt' | 'any'; idleMs?: number; probe?: typeof run; connect?: AppServerAdapter['connect']
   } = {}) {
     this.exe = exe;
     this.write = write;
     this.home = options.home || path.join(os.homedir(),'.codex');
+    this.authMode = options.authMode ?? 'chatgpt';
     this.idleMs = options.idleMs ?? 60000;
     this.helper = options.probe ?? run;
     this.connect = options.connect ?? ((...args) => new AppTransport(...args));
@@ -88,12 +91,13 @@ export class AppServerAdapter implements CodexAdapter {
     const client = this.client!;
     await client.bounded(Math.min(deadline,Date.now()+8000),signal,async () => {
       if (fresh) {
-        const hello = await client.request('initialize',{clientInfo:{name:'local-agent-bridge',version:'2.0.0'},capabilities:{experimentalApi:true}});
+        const hello = await client.request('initialize',{clientInfo:{name:'local-agent-bridge',version:bridgeVersion},capabilities:{experimentalApi:true}});
         if (typeof hello?.userAgent !== 'string') throw Error('unsupported_app_server');
         client.notify('initialized');
       }
       const auth = await client.request('account/read',{refreshToken:false});
-      if (auth?.account?.type !== 'chatgpt') throw Error('chatgpt_login_required');
+      const authType = auth?.account?.type;
+      if (authType !== 'chatgpt' && !(this.authMode === 'any' && authType === 'apiKey')) throw Error('chatgpt_login_required');
       if (this.write && process.platform === 'win32') {
         const readiness = await client.request('windowsSandbox/readiness',undefined).catch(error => {
           if (error.message === 'app_server_rpc_error') throw Error('windows_sandbox_readiness_unavailable');
@@ -107,7 +111,7 @@ export class AppServerAdapter implements CodexAdapter {
     client.release(this.idleMs);
   }
 
-  async execute(request: ExecRequest, workspace: string, prompt: string, deadline: number, signal?: AbortSignal, onDispatch?: () => void) {
+  async execute(request: ExecRequest, workspace: string, prompt: string, deadline: number, signal?: AbortSignal, onDispatch?: () => void, onSession?: (sessionId: string) => void) {
     const client = this.client;
     if (!client || client.dead) throw Error('app_server_disconnected');
     let submitted = false, tokenUsage;
@@ -134,6 +138,7 @@ export class AppServerAdapter implements CodexAdapter {
         threadId = thread?.thread?.id;
         if (!threadId || !uuid.test(threadId) || request.fork && request.sessionId === threadId ||
             !request.fork && request.sessionId && request.sessionId !== threadId) throw Error('session_mismatch');
+        onSession?.(threadId);
         const policy = thread.sandbox;
         if (!samePath(thread.cwd,workspace) || thread.modelProvider !== 'openai' || thread.approvalPolicy !== 'never' ||
             policy?.type !== (this.write ? 'workspaceWrite' : 'readOnly') || policy.networkAccess !== false ||
@@ -144,6 +149,7 @@ export class AppServerAdapter implements CodexAdapter {
         if (!Array.isArray(tools.data) || tools.data.length || tools.nextCursor) throw isolation();
 
         let finalText = '', limited = false;
+        let baseTotal: Record<string, number> | undefined;
         const started = new Set<string>();
         const early: [string,any][] = [];
         let finish: (value: any) => void;
@@ -152,9 +158,31 @@ export class AppServerAdapter implements CodexAdapter {
           if (!p || p.threadId !== threadId) return;
           if (!turnId) {early.push([name,p]); return;}
           if ((p.turnId ?? p.turn?.id) !== turnId) return;
-          if (name === 'thread/tokenUsage/updated') tokenUsage = p.tokenUsage;
+          if (name === 'thread/tokenUsage/updated' && p.tokenUsage) {
+            const incoming = p.tokenUsage;
+            if (!baseTotal && incoming.total && incoming.last) {
+              const baseline: Record<string, number> = {};
+              for (const k of ['inputTokens','cachedInputTokens','outputTokens','reasoningOutputTokens','totalTokens']) {
+                if (Number.isSafeInteger(incoming.total[k]) && Number.isSafeInteger(incoming.last[k])) {
+                  baseline[k] = Math.max(0, incoming.total[k] - incoming.last[k]);
+                }
+              }
+              if (Object.keys(baseline).length) baseTotal = baseline;
+            }
+            if (baseTotal && incoming.total) {
+              const turnDelta: Record<string, number> = {};
+              for (const [k, baseVal] of Object.entries(baseTotal)) {
+                if (Number.isSafeInteger(incoming.total[k]) && incoming.total[k] >= baseVal) {
+                  turnDelta[k] = incoming.total[k] - baseVal;
+                }
+              }
+              tokenUsage = {...incoming, last: Object.keys(turnDelta).length ? turnDelta : incoming.last};
+            } else {
+              tokenUsage = incoming;
+            }
+          }
           if (name === 'item/started' && p.item?.type === 'commandExecution') {
-            started.add(p.item.id);
+            started.add(p.item.id ?? `cmd-${started.size}`);
             if (request.maxCommands && started.size > request.maxCommands) {limited = true; interrupt();}
           }
           if (name === 'item/completed' && p.item?.type === 'commandExecution')
@@ -188,9 +216,12 @@ export class AppServerAdapter implements CodexAdapter {
         let body;
         try {body = JSON.parse(finalText);} catch {throw Error('protocol_error');}
         if (!['completed','partial','blocked'].includes(body?.taskStatus) || typeof body.answer !== 'string' ||
-            !Array.isArray(body.testsRun) || !Array.isArray(body.untested)) throw Error('protocol_error');
-        return {...common,status:body.taskStatus === 'completed' ? 'ok' : body.taskStatus,answer:typeof body.summary === 'string' && body.summary.trim() ? body.summary : body.answer,
-          testsRun:body.testsRun,untested:body.untested};
+            !Array.isArray(body.testsRun) || !body.testsRun.every(item => typeof item === 'string') ||
+            !Array.isArray(body.untested) || !body.untested.every(item => typeof item === 'string')) throw Error('protocol_error');
+        const handoff = typeof body.summary === 'string' && body.summary.trim() ? body.summary : body.answer;
+        const status = body.taskStatus === 'completed' ? 'ok' : body.taskStatus;
+        if (status === 'ok' && !handoff.trim()) return {...common,status:'empty_response',answer:''};
+        return {...common,status,answer:handoff,testsRun:body.testsRun,untested:body.untested};
       },interrupt);
     } catch (error) {
       if (submitted && threadId && error.message === 'timed_out') return {status:'timed_out',sessionId:threadId,tokenUsage,commands};

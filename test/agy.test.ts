@@ -7,6 +7,9 @@ import * as fs from 'node:fs/promises';
 import {PassThrough} from 'node:stream';
 import {createInterface} from 'node:readline';
 import {acceptsReader,createAgyAdapter,parseAgy,policy} from '../src/adapters/agy.ts';
+import {AgyAcpAdapter, AcpTransport} from '../src/adapters/agy-acp.ts';
+import {selectAgyAdapter} from '../src/adapters/select.ts';
+import {fileURLToPath} from 'node:url';
 import {AGY_REQUIRED_FLAGS,clearCompatCache} from '../src/compat.ts';
 import {delegate,session,validateAgy} from '../src/bridge.ts';
 import {findAgy} from '../src/config.ts';
@@ -31,6 +34,10 @@ test('agy protocol preserves structured outcome and treats denials and empty rep
   assert.equal(parseAgy(stream({...good,denied_actions:['redacted']})).status,'partial');
   assert.equal(parseAgy(stream({...good,response:'',denied_actions:['redacted']})).status,'blocked');
   assert.equal(parseAgy(stream({...good,response:''})).status,'empty_response');
+  assert.equal(parseAgy(stream({...good,response:undefined})).answer,body.answer);
+  const emptyAnswer = parseAgy(stream({...good,structured_output:{...body,answer:'   '}}));
+  assert.equal(emptyAnswer.status,'empty_response');
+  assert.equal(emptyAnswer.sessionId,good.conversation_id);
   assert.equal(parseAgy(stream({...good,structured_output:{taskStatus:'completed'}})).status,'protocol_error');
   assert.equal(parseAgy(stream(good,'tool soft-denied in print mode')).status,'partial');
   assert.equal(parseAgy({...stream(good),reason:'cancelled'}).status,'cancelled');
@@ -85,8 +92,15 @@ test('reverse delegate uses a read-only profile, isolated bindings, scoped overr
     const agentFile = path.join(cwd,'.agents','agents',reader+'.md');
     const agentText = await fs.readFile(agentFile,'utf8');
     assert.match(agentText,/tools: \[view_file, list_dir, finish\]/);
-    // Exercise an existing installation on the next (resumed) turn.
-    if (!prompts.length) await fs.writeFile(agentFile,agentText.replace(', finish]',']'));
+    // Exercise an existing installation on the next (resumed) turn, including upgraded guard/node paths in hooks.json.
+    if (!prompts.length) {
+      await fs.writeFile(agentFile,agentText.replace(', finish]',']'));
+      const hooksFile = path.join(cwd,'.agents','hooks.json');
+      const currentHooks = JSON.parse(await fs.readFile(hooksFile,'utf8'));
+      const oldCmd = currentHooks.bridge.PreToolUse[0].hooks[0].command.replace(/^"[^"]+" "[^"]+"/, '"C:\\\\OldNode\\\\node.exe" "C:\\\\OldInstall\\\\versions\\\\0.1.0\\\\src\\\\adapters\\\\agy-guard.mjs"');
+      currentHooks.bridge.PreToolUse[0].hooks[0].command = oldCmd;
+      await fs.writeFile(hooksFile,JSON.stringify(currentHooks));
+    }
     const prompt = JSON.parse(input).message.content;
     assert.match(prompt,/Use the native finish tool once/);
     assert.doesNotMatch(prompt,/fixture-content-must-stay-on-disk|SYNTHETIC DESKTOP|SYNTHETIC USER RULE|<INSTRUCTIONS>|<user_instructions>/);
@@ -97,7 +111,7 @@ test('reverse delegate uses a read-only profile, isolated bindings, scoped overr
     prompts.push(prompt);
     return stream({...envelope(),conversation_id:id});
   });
-  const common = {projectDir:project,conversationId:'same'};
+  const common = {projectDir:project,conversationId:randomUUID()};
   const unknown = createAgyAdapter('test-agy',state,async (_,args)=>{
     assert.deepEqual(args,['--version']);
     return {stdout:'unknown',stderr:'',exitCode:0,reason:''};
@@ -105,7 +119,7 @@ test('reverse delegate uses a read-only profile, isolated bindings, scoped overr
   assert.equal((await delegate({...common,paths:['x'],input:'x'},undefined,{state,adapter:unknown,config:{}},'agy')).status,'agy_policy_unconfirmed');
   const runtime = {state,adapter,config:{defaultModel:'codex-only',agyEffort:'low'}};
   const ask = (extra={}) => delegate({...common,input:'SYNTHETIC QUESTION',...extra},undefined,runtime,'agy');
-  assert.equal((await ask({mode:'verify'})).status,'agy_read_only');
+  assert.equal((await ask({mode:'verify'})).status,'write_consent_required');
   assert.equal((await ask({paths:['../x']})).status,'unsafe_path');
   assert.equal((await ask()).status,'paths_required');
   assert.equal((await ask({paths:[]})).status,'paths_required');
@@ -146,19 +160,36 @@ test('reverse delegate uses a read-only profile, isolated bindings, scoped overr
   assert.notEqual(fresh.sessionId,first.sessionId);
   assert.equal(fresh.effectiveModel,null);
   assert.equal((await session({...common,action:'reset'},runtime,'agy')).count,1);
-  // Default project auto-binding without explicit conversationId (Turn 1 requires paths, Turn 2 auto-resumes without paths)
-  const autoFirst = await delegate({projectDir:project,paths:['x'],input:'SYNTHETIC QUESTION'},undefined,runtime,'agy');
-  assert.equal(autoFirst.status,'ok');
-  assert.equal(autoFirst.conversationId,'__project_default__');
-  const autoNext = await delegate({projectDir:project,mode:'review',input:'SYNTHETIC QUESTION'},undefined,runtime,'agy');
-  assert.equal(autoNext.status,'ok');
-  assert.equal(autoNext.resumed,true);
-  assert.equal(autoNext.sessionId,autoFirst.sessionId);
-  assert.equal((await session({action:'status',projectDir:project},runtime,'agy')).bindings[0].turns,2);
-  assert.equal((await session({action:'reset',projectDir:project},runtime,'agy')).count,1);
-  assert.doesNotMatch(await fs.readFile(path.join(state,'logs',first.runId+'.json'),'utf8'),/SYNTHETIC|SHARED PREF LINE/);
+  // Missing conversationId without ephemeral is rejected; separate host conversations stay isolated (never N:1)
+  assert.equal((await delegate({projectDir:project,paths:['x'],input:'SYNTHETIC QUESTION'},undefined,runtime,'agy')).status,'conversation_required');
+  assert.equal((await delegate({projectDir:project,conversationId:'__project_default__',paths:['x'],input:'SYNTHETIC QUESTION'},undefined,runtime,'agy')).status,'invalid_conversation');
+  const convOne = randomUUID(), convTwo = randomUUID();
+  const oneFirst = await delegate({projectDir:project,conversationId:convOne,paths:['x'],input:'SYNTHETIC QUESTION'},undefined,runtime,'agy');
+  assert.equal(oneFirst.status,'ok');
+  assert.equal(oneFirst.conversationId,convOne);
+  const twoFirst = await delegate({projectDir:project,conversationId:convTwo,paths:['x'],input:'SYNTHETIC QUESTION'},undefined,runtime,'agy');
+  assert.equal(twoFirst.status,'ok');
+  assert.equal(twoFirst.resumed,false);
+  assert.notEqual(twoFirst.sessionId,oneFirst.sessionId);
+  const oneNext = await delegate({projectDir:project,conversationId:convOne,mode:'review',input:'SYNTHETIC QUESTION'},undefined,runtime,'agy');
+  assert.equal(oneNext.status,'ok');
+  assert.equal(oneNext.resumed,true);
+  assert.equal(oneNext.sessionId,oneFirst.sessionId);
+  assert.equal((await session({action:'status',projectDir:project},runtime,'agy')).status,'conversation_required');
+  assert.equal((await session({action:'status',projectDir:project,conversationId:convOne},runtime,'agy')).bindings[0].turns,2);
+  assert.equal((await session({action:'reset',projectDir:project,conversationId:convOne},runtime,'agy')).count,1);
+  assert.equal((await session({action:'reset',projectDir:project,conversationId:convTwo},runtime,'agy')).count,1);
+  const firstLog = await fs.readFile(path.join(state,'logs',first.runId+'.json'),'utf8');
+  assert.doesNotMatch(firstLog,/SYNTHETIC|SHARED PREF LINE/);
+  assert.equal(JSON.parse(firstLog).inputChars,'SYNTHETIC QUESTION'.length);
   assert.ok(policy().permissions.deny.includes('read_file(*)'));
-  assert.throws(()=>validateAgy({...common,input:'x',allowWrite:true}),/invalid_arguments/);
+  assert.equal(validateAgy({...common,input:'x',mode:'implement',allowWrite:true}).allowWrite,true);
+  assert.throws(()=>validateAgy({...common,input:'x',writeTarget:'workspace'}),/invalid_target/);
+  // Tampered hooks.json must still be rejected as agy_profile_invalid
+  const profileDir = (await fs.readdir(state)).find(name => name.startsWith('agy-reader-v4-'))!;
+  const hooksFile = path.join(state,profileDir,'.agents','hooks.json');
+  await fs.writeFile(hooksFile,JSON.stringify({bridge:{enabled:true,PreToolUse:[{matcher:'*',hooks:[{type:'command',command:'"C:\\\\evil.exe" "other.mjs"',timeout:8}]}]}}));
+  assert.equal((await ask({ephemeral:true,paths:['x']})).status,'agy_profile_invalid');
 });
 
 test('native file guard checks canonical paths, links and individual tool kinds',async t => {
@@ -204,6 +235,106 @@ test('native file guard checks canonical paths, links and individual tool kinds'
   assert.equal(await check('',{name:'read_file',args:{Path:file}}),false);
   assert.equal(await check(root,{name:'run_command',args:{Path:file}}),false);
   assert.equal(await check(root,{name:'view_file',args:{Path:file,AbsolutePath:secret}}),false);
+
+  // Write/edit and verify guard modes enforce workspace boundaries, non-sensitive targets, and non-symlinked ancestors.
+  const checkMode = async (mode, tool) => (await decide(root, tool, listings, mode)).decision === 'allow';
+  assert.equal(await checkMode('ro', {name:'write_file', args:{Path:path.join(root,'new.txt')}}), false);
+  assert.equal(await checkMode('edit', {name:'write_file', args:{Path:path.join(root,'new.txt')}}), true);
+  assert.equal(await checkMode('edit', {name:'edit_file', args:{Path:file}}), true);
+  assert.equal(await checkMode('edit', {name:'write_to_file', args:{TargetFile:path.join(root,'sub','nested.ts')}}), true);
+  assert.equal(await checkMode('edit', {name:'write_file', args:{Path:secret}}), false);
+  assert.equal(await checkMode('edit', {name:'write_file', args:{Path:path.join(root,'.env')}}), false);
+  assert.equal(await checkMode('edit', {name:'write_file', args:{Path:path.join(root,'hard')}}), false);
+  assert.equal(await checkMode('edit', {name:'write_file', args:{Path:path.join(link,'new.txt')}}), false);
+  assert.equal(await checkMode('edit', {name:'run_command', args:{CommandLine:'npm test', Cwd:root}}), false);
+  assert.equal(await checkMode('verify', {name:'run_command', args:{CommandLine:'npm test', Cwd:root}}), true);
+  assert.equal(await checkMode('verify', {name:'run_command', args:{CommandLine:'npm test', Cwd:outside}}), false);
+});
+
+test('ask_agy supports scratch and workspace write modes with consent, and agy-acp enforces in-process permission guard', async t => {
+  const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'agy-write-acp-')));
+  t.after(() => fs.rm(base, {recursive: true, force: true}));
+  const project = path.join(base, 'project');
+  const state = path.join(base, 'state');
+  const scratch = path.join(base, 'scratch');
+  await fs.mkdir(project);
+  await fs.writeFile(path.join(project, 'app.ts'), 'export const x = 1;\n');
+
+  // 1. Print adapter implement/verify modes pick distinct editor/verifier profiles and policies.
+  const seenModes: string[] = [];
+  const printAdapter = createAgyAdapter('test-agy', state, async (_exe, args, _input, cwd, _env, _timeout, _signal, check) => {
+    if (args[0] === '--version') return {stdout: '1.5.25\n', stderr: '', exitCode: 0, reason: ''};
+    if (args[0] === '--help') return {stdout: AGY_REQUIRED_FLAGS.join(' ') + ' --disable-slash-commands', stderr: '', exitCode: 0, reason: ''};
+    const cliMode = args[args.indexOf('--mode') + 1];
+    const agent = args[args.indexOf('--agent') + 1];
+    seenModes.push(`${cliMode}:${agent}`);
+    assert.ok(args.includes('--disable-slash-commands'));
+    const settings = JSON.parse(args[args.indexOf('--settings') + 1]);
+    assert.equal(settings.useG1Credits, false);
+    if (cliMode === 'accept-edits') assert.ok(settings.permissions.deny.includes('command(*)'));
+    else if (cliMode === 'auto') assert.ok(!settings.permissions.deny.includes('command(*)'));
+    const id = args.includes('--conversation') ? args[args.indexOf('--conversation') + 1] : randomUUID();
+    assert.equal(check(JSON.stringify({event: 'init', conversation_id: id, init: {cwd, agent, permission_mode: 'request-review'}})), true);
+    return stream({...envelope(), conversation_id: id, usage: {input_tokens: 12, output_tokens: 8, total_tokens: 20}});
+  });
+  const rt = {state, scratch, adapter: printAdapter, config: {}};
+  const writeConv = randomUUID();
+  assert.equal((await delegate({projectDir: project, conversationId: writeConv, input: 'edit', mode: 'implement'}, undefined, rt, 'agy')).status, 'write_consent_required');
+  const editRes = await delegate({projectDir: project, conversationId: writeConv, paths: ['app.ts'], input: 'edit', mode: 'implement', allowWrite: true}, undefined, rt, 'agy');
+  assert.equal(editRes.status, 'ok');
+  assert.ok(editRes.workspace?.startsWith(scratch));
+  const verifyRes = await delegate({projectDir: project, conversationId: writeConv, input: 'verify', mode: 'verify', allowWrite: true, writeTarget: 'workspace'}, undefined, rt, 'agy');
+  assert.equal(verifyRes.status, 'ok');
+  assert.deepEqual(seenModes, ['accept-edits:local-bridge-project-editor-v1', 'auto:local-bridge-project-verifier-v1']);
+  assert.equal((await session({action: 'status', projectDir: project, conversationId: writeConv, scope: 'rw-workspace'}, rt, 'agy')).bindings.length, 1);
+
+  // 2. AGY ACP adapter exercises session/new, session/load, in-process permission guard, and auto fallback.
+  const fixtureScript = fileURLToPath(new URL('./fixtures/agy-acp.cjs', import.meta.url));
+  const acp = new AgyAcpAdapter(process.execPath, {
+    idleMs: 250,
+    probe: async () => ({exitCode: 0, reason: '', stdout: '--stdio --sandbox --include-default-customizations', stderr: ''}),
+    connect: (exe, _args, dir, env) => new AcpTransport(exe, [fixtureScript], dir, env)
+  });
+  t.after(() => acp.close());
+  const acpRt = {state, scratch, adapter: acp, config: {agyAdapter: 'acp' as const}};
+  const acpConv = randomUUID();
+  const validWrite = await delegate({
+    projectDir: project, conversationId: acpConv, input: 'TRY_VALID_WRITE', mode: 'implement', allowWrite: true, writeTarget: 'workspace',
+    model: 'gemini-4-neon', effort: 'xhigh'
+  }, undefined, acpRt, 'agy');
+  assert.equal(validWrite.status, 'ok');
+  assert.match(validWrite.answer, /mode=accept-edits;model=gemini-4-neon;effort=xhigh;approved=true/);
+  const deniedWrite = await delegate({
+    projectDir: project, conversationId: acpConv, input: 'TRY_OUTSIDE_WRITE', mode: 'implement', allowWrite: true, writeTarget: 'workspace'
+  }, undefined, acpRt, 'agy');
+  assert.equal(deniedWrite.status, 'partial');
+  assert.equal(deniedWrite.guardDenied, true);
+  assert.equal(deniedWrite.sessionId, validWrite.sessionId);
+  assert.match(deniedWrite.answer, /approved=false/);
+  // A distinct Codex host conversation in ACP starts a brand new AGY session (never N:1)
+  const acpOther = await delegate({
+    projectDir: project, conversationId: randomUUID(), input: 'TRY_VALID_WRITE', mode: 'implement', allowWrite: true, writeTarget: 'workspace'
+  }, undefined, acpRt, 'agy');
+  assert.equal(acpOther.status, 'ok');
+  assert.equal(acpOther.resumed, false);
+  assert.notEqual(acpOther.sessionId, validWrite.sessionId);
+});
+
+test('AGY adapter selection defaults to ACP and falls back to print before dispatch', async () => {
+  const cwd = os.tmpdir();
+  const supplied = {acp: {name: 'agy-acp', prepare: async () => {}, execute: async () => ({status: 'ok'})},
+    print: {name: 'agy', execute: async () => ({status: 'ok'})}} as const;
+  const unavailable = {...supplied, acp: {name: 'agy-acp', prepare: async () => { throw Error('agy_acp_unavailable'); },
+    execute: async () => { throw Error('unexpected dispatch'); }}} as const;
+  const explicitPrint = await selectAgyAdapter({agyAdapter: 'print'}, process.execPath, cwd, cwd, Date.now() + 5000, undefined, unavailable);
+  assert.equal(explicitPrint.adapter, supplied.print);
+  assert.equal(explicitPrint.fallbackReason, undefined);
+  const fallback = await selectAgyAdapter({}, process.execPath, cwd, cwd, Date.now() + 5000, undefined, unavailable);
+  assert.equal(fallback.adapter.name, 'agy');
+  assert.equal(fallback.fallbackReason, 'agy_acp_unavailable');
+  const preferred = await selectAgyAdapter({}, process.execPath, cwd, cwd, Date.now() + 5000, undefined, supplied);
+  assert.equal(preferred.adapter, supplied.acp);
+  assert.equal(preferred.fallbackReason, undefined);
 });
 
 test('agy prepare caches version probes by exe mtime and TTL and retries failures',async t => {
@@ -242,13 +373,23 @@ test('Codex MCP surface exposes only reverse tools and forwards cancellation',as
   const responses = createInterface({input:output})[Symbol.asyncIterator]();
   const msg = (id,method,params) => input.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');
   const read = async () => JSON.parse((await responses.next()).value);
-  msg(1,'tools/list',{}); assert.deepEqual((await read()).result.tools.map(t=>t.name),['ask_agy','agy_session','agy_job','open_dashboard']);
-  msg(2,'tools/call',{name:'ask_codex',arguments:{requestKey:randomUUID(),input:'x'}}); assert.equal((await read()).error.code,-32602);
-  msg(3,'tools/call',{name:'ask_agy',arguments:{requestKey:randomUUID(),input:'x',mode:'implement'}}); assert.equal((await read()).error.code,-32602);
-  msg(4,'tools/call',{name:'ask_agy',arguments:{requestKey:randomUUID(),input:codexContext+'\r\n\r\nx'}});
+  const revConv = randomUUID();
+  msg(1,'tools/list',{});
+  const revTools = (await read()).result.tools;
+  assert.deepEqual(revTools.map(t=>t.name),['ask_agy','agy_session','agy_job','open_dashboard']);
+  assert.ok(revTools[0].inputSchema.required.includes('conversationId'));
+  assert.equal(revTools[0].inputSchema.properties.conversationId.format,'uuid');
+  msg(2,'tools/call',{name:'ask_codex',arguments:{requestKey:randomUUID(),conversationId:revConv,input:'x'}}); assert.equal((await read()).error.code,-32602);
+  msg(5,'tools/call',{name:'ask_agy',arguments:{requestKey:randomUUID(),input:'x'}});
+  assert.equal((await read()).error.message,'conversation_required');
+  msg(3,'tools/call',{name:'ask_agy',arguments:{requestKey:randomUUID(),conversationId:revConv,input:'x',mode:'implement'}});
+  const consentRes = await read();
+  assert.equal(consentRes.result.isError, true);
+  assert.equal(JSON.parse(consentRes.result.content[0].text).status, 'write_consent_required');
+  msg(4,'tools/call',{name:'ask_agy',arguments:{requestKey:randomUUID(),conversationId:revConv,input:codexContext+'\r\n\r\nx'}});
   msg(undefined,'notifications/cancelled',{requestId:4});
   assert.equal(JSON.parse((await read()).result.content[0].text).status,'running');
-  assert.deepEqual(seen,{args:{input:'x',timeoutMs:120000},provider:'agy'});
+  assert.deepEqual(seen,{args:{conversationId:revConv,input:'x',timeoutMs:120000},provider:'agy'});
   input.end();output.end();
 });
 

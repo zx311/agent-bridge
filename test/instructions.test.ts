@@ -35,20 +35,21 @@ test('Codex exec isolates project documents and host features', () => {
 
 test('both request validators strip line-start instruction blocks and preserve inline mentions', () => {
   const question = '  How should a parser handle `<INSTRUCTIONS>` and `<user_instructions>` inline?  ';
+  const convId = randomUUID();
   for (const check of [validate, validateAgy]) {
-    assert.equal(check({input: question}).input, question);
+    assert.equal(check({input: question, conversationId: convId}).input, question);
     const unicodeBoundary = '🙂'.repeat(4000);
-    assert.equal(check({input:unicodeBoundary}).input,unicodeBoundary);
+    assert.equal(check({input:unicodeBoundary, conversationId: convId}).input,unicodeBoundary);
     const paths = ['one.ts','two.ts','three.ts','four.ts','five.ts'];
-    assert.deepEqual(check({input:question,paths}).paths,paths);
+    assert.deepEqual(check({input:question, conversationId: convId, paths}).paths,paths);
     const wrapped = [
       '# AGENTS.md instructions for the project', '', '  <INSTRUCTIONS>', 'Project fixture text', '</INSTRUCTIONS>',
       question, '\t<user_instructions>User fixture text</user_instructions>'
     ].join('\r\n');
-    assert.equal(check({input: wrapped}).input, question.trim());
+    assert.equal(check({input: wrapped, conversationId: convId}).input, question.trim());
     for (const tag of ['INSTRUCTIONS', 'user_instructions']) {
       for (const malformed of [`<${tag}`, `<${tag}>unclosed`, `</${tag}>`]) {
-        assert.throws(() => check({input: `${question}\n  ${malformed}`}), {message: 'instruction_context_blocked'});
+        assert.throws(() => check({input: `${question}\n  ${malformed}`, conversationId: convId}), {message: 'instruction_context_blocked'});
       }
     }
   }
@@ -115,9 +116,10 @@ test('delegation injects instruction context for fresh sessions and respects eac
     prompts.push(prompt);
     return {status: 'ok', sessionId: request.fork ? randomUUID() : request.sessionId ?? randomUUID()};
   }};
+  const fixtureConv = randomUUID();
   const ask = async (request: Partial<BridgeRequest> = {}, config: Config = {}, project = true, shared = true) => {
     const count = prompts.length;
-    const result = await delegate({input: 'Review fixture source', projectDir: root, conversationId: 'fixture',
+    const result = await delegate({input: 'Review fixture source', projectDir: root, conversationId: fixtureConv,
       paths: ['src/main.ts'], ...request}, undefined, {adapter, state, scratch, config});
     assert.equal(result.status, 'ok');
     assert.equal(prompts.length, count + 1);
@@ -130,7 +132,9 @@ test('delegation injects instruction context for fresh sessions and respects eac
     assert.equal(prompt.includes(sharedInstructionsHeading), shared);
     assert.equal(prompt.includes(`<BRIDGE_SHARED_INSTRUCTIONS>\n${sharedBody}\n</BRIDGE_SHARED_INSTRUCTIONS>`), shared);
     const log = await fs.readFile(path.join(state, 'logs', result.runId + '.json'), 'utf8');
-    assert.equal(JSON.parse(log).runId, result.runId);
+    const parsedLog = JSON.parse(log);
+    assert.equal(parsedLog.runId, result.runId);
+    assert.equal(parsedLog.inputChars, [...(request.input ?? 'Review fixture source')].length);
     assert.ok(!log.includes(sharedBody));
     return result;
   };
@@ -138,6 +142,8 @@ test('delegation injects instruction context for fresh sessions and respects eac
   const first = await ask();
   assert.equal(first.resumed, false);
   assert.match(prompts[0], /Act as one external agent\./);
+  assert.match(prompts[0], /active shell syntax and available tools/);
+  assert.match(prompts[0], /Batch cohesive file edits cleanly/);
   assert.match(prompts[0], /Do not run tests in read-only modes/);
   assert.match(prompts[0], /Priority paths: \["src(?:\\\/|\\\\|\/)main\.ts"\]/);
   const resumed = await ask({paths: []}, {}, false, false);
@@ -154,7 +160,7 @@ test('delegation injects instruction context for fresh sessions and respects eac
   const fresh = await ask({newSession: true});
   assert.notEqual(fresh.sessionId, first.sessionId);
   assert.equal(fresh.resumed, false);
-  await ask({projectDir: undefined, conversationId: undefined, paths: []}, {}, false, true);
+  await ask({projectDir: undefined, conversationId: undefined, ephemeral: true, paths: []}, {}, false, true);
   await ask({ephemeral: true}, {projectInstructions: 'off'}, false, true);
   await ask({ephemeral: true}, {sharedInstructionsEnabled: false}, true, false);
   const scratchRun = await ask({mode: 'implement', allowWrite: true, input: 'Implement and run the full regression suite'}, {}, false, true);
@@ -162,7 +168,7 @@ test('delegation injects instruction context for fresh sessions and respects eac
   assert.match(prompts.at(-1)!, /run the full regression suite\n\nVerification: Run only targeted regression checks for changed behavior/);
   const verified = await ask({mode: 'verify', allowWrite: true, paths: undefined}, {}, false, false);
   assert.equal(verified.sessionId,scratchRun.sessionId);
-  assert.match(prompts.at(-1)!, /Run only targeted regression checks for changed behavior.*host-assigned checks.*testsRun.*untested/);
+  assert.match(prompts.at(-1)!, /Run only targeted regression checks for changed behavior.*host-assigned checks runnable in this sandbox.*Do not invoke or retry binaries or paths outside this sandbox once denied\/missing.*testsRun.*untested/);
   assert.doesNotMatch(prompts.at(-1)!, /Act as one external agent\./);
 });
 
@@ -256,15 +262,16 @@ test('timed-out exec preserves sessionId, logs it, and lets the next turn resume
   });
   adapter.prepare = async () => {};
 
-  const first = await delegate({input: 'first attempt', projectDir: root, conversationId: 'timeout-resume'}, undefined, {adapter, state, config: {}});
+  const timeoutConv = randomUUID();
+  const first = await delegate({input: 'first attempt', projectDir: root, conversationId: timeoutConv}, undefined, {adapter, state, config: {}});
   assert.equal(first.status, 'timed_out');
   assert.equal(first.sessionId, sid);
   assert.equal(first.turns, 0);
   const log = JSON.parse(await fs.readFile(path.join(state, 'logs', first.runId + '.json'), 'utf8'));
   assert.equal(log.sessionId, sid);
-  assert.equal((await session({action: 'status', projectDir: root, conversationId: 'timeout-resume'}, {state})).bindings[0].sessionId, sid);
+  assert.equal((await session({action: 'status', projectDir: root, conversationId: timeoutConv}, {state})).bindings[0].sessionId, sid);
 
-  const second = await delegate({input: 'continue', projectDir: root, conversationId: 'timeout-resume'}, undefined, {adapter, state, config: {}});
+  const second = await delegate({input: 'continue', projectDir: root, conversationId: timeoutConv}, undefined, {adapter, state, config: {}});
   assert.equal(second.status, 'ok');
   assert.equal(second.resumed, true);
   assert.equal(second.sessionId, sid);

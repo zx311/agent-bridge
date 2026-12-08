@@ -20,7 +20,7 @@ export async function hasBlockingCodexConfig(home: string) {
     throw error;
   });
   if (!entry) return false;
-  // Accept only the trust records Codex writes on opening a project. Keep arbitrary TOML out.
+  // Accept only Codex's own project trust and Windows sandbox records. Keep arbitrary TOML out.
   const limit = 64 * 1024;
   if (!entry.isFile() || entry.size > limit || !(await isIndependentHome(home))) return true;
   const handle = await fs.open(file,'r');
@@ -28,9 +28,14 @@ export async function hasBlockingCodexConfig(home: string) {
     const bytes = Buffer.alloc(limit + 1);
     const {bytesRead} = await handle.read(bytes);
     if (bytesRead !== entry.size) return true;
-    const lines = bytes.subarray(0,bytesRead).toString('utf8').split(/\r?\n/).filter(line => /[^ \t]/.test(line));
-    if (!lines.length || lines.length % 2) return true;
+    const lines = bytes.subarray(0,bytesRead).toString('utf8').replace(/^\uFEFF/, '').split(/\r?\n/).filter(line => /[^ \t]/.test(line));
+    if (!lines.length) return false;
+    if (lines.length % 2) return true;
     for (let index = 0; index < lines.length; index += 2) {
+      if (/^[ \t]*\[windows\][ \t]*$/.test(lines[index])) {
+        if (!/^[ \t]*sandbox[ \t]*=[ \t]*(?:"(?:elevated|unelevated)"|'(?:elevated|unelevated)')[ \t]*$/.test(lines[index+1])) return true;
+        continue;
+      }
       const section = /^[ \t]*\[projects\.(?:'([^'\x00-\x1f\x7f]+)'|("(?:[^"\\\x00-\x1f\x7f]|\\["\\])+"))\][ \t]*$/.exec(lines[index]);
       if (!section || !/^[ \t]*trust_level[ \t]*=[ \t]*"(?:trusted|untrusted)"[ \t]*$/.test(lines[index+1])) return true;
       const project = section[1] ?? JSON.parse(section[2]);

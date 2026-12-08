@@ -77,6 +77,10 @@ export class JobManager {
   private receipts: string;
   constructor(state = stateDir()) {this.receipts = path.join(state,'requests');}
 
+  private jobKey(provider: Provider, jobId: string) {
+    return provider + ':' + jobId;
+  }
+
   private receipt(provider:Provider,id:string) {
     if (!uuid.test(id)) throw Error('invalid_request_key');
     return path.join(this.receipts,provider+'-'+id.toLowerCase());
@@ -87,10 +91,25 @@ export class JobManager {
     for (const suffix of ['.done','']) {
       try {
         const data = readFileSync(file+suffix,'utf8');
-        return {status:'recovery_only' as const,jobId,...(suffix ? JSON.parse(data) : {})};
+        if (!suffix) return {status:'recovery_only' as const,jobId};
+        try {
+          const parsed = JSON.parse(data);
+          return {status:'recovery_only' as const,jobId,...(parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {})};
+        } catch {
+          return {status:'recovery_only' as const,jobId};
+        }
       } catch (error) {if (error.code !== 'ENOENT') throw error;}
     }
     return {status:'job_not_found' as const,jobId};
+  }
+
+  private matchesReceipt(receipt: string, fingerprint: string) {
+    try {
+      return readFileSync(receipt, 'utf8') === fingerprint;
+    } catch (error) {
+      if (error.code === 'ENOENT') return false;
+      throw error;
+    }
   }
 
   private prune() {
@@ -131,16 +150,34 @@ export class JobManager {
     const receipt = this.receipt(provider,jobId);
     const fingerprint = createHash('sha256').update(signature).digest('hex');
     const conflict = {status:'request_key_conflict' as const,jobId};
-    const existing = this.jobs.get(jobId);
-    if (existing && existing.provider === provider) return existing.fingerprint === fingerprint ? this.snapshot(existing) : conflict;
+    const existing = this.jobs.get(this.jobKey(provider, jobId));
+    if (existing && existing.provider === provider) {
+      if (existing.fingerprint !== fingerprint) return conflict;
+      // Allow retrying with the same key when the prior attempt failed before dispatch (e.g. bridge_busy).
+      if (existing.status === 'done' && existing.result?.dispatched === false) {
+        this.jobs.delete(this.jobKey(provider, jobId));
+        try { rmSync(receipt, {force: true}); } catch {}
+        try { rmSync(receipt + '.done', {force: true}); } catch {}
+      } else {
+        return this.snapshot(existing);
+      }
+    }
     const recovered = this.recover(provider,jobId);
-    if (recovered.status !== 'job_not_found') return readFileSync(receipt,'utf8') === fingerprint ? recovered : conflict;
+    if (recovered.status !== 'job_not_found') {
+      if (!this.matchesReceipt(receipt, fingerprint)) return conflict;
+      if ((recovered as any).dispatched === false) {
+        try { rmSync(receipt, {force: true}); } catch {}
+        try { rmSync(receipt + '.done', {force: true}); } catch {}
+      } else {
+        return recovered;
+      }
+    }
     if ([...this.jobs.values()].filter(job => job.status === 'running').length >= MAX_RETAINED_JOBS) return {status:'queue_full' as const};
     mkdirSync(this.receipts,{recursive:true});
     try {writeFileSync(receipt,fingerprint,{flag:'wx',mode:0o600});}
     catch (error) {
       if (error.code !== 'EEXIST') throw error;
-      return readFileSync(receipt,'utf8') === fingerprint ? this.recover(provider,jobId) : conflict;
+      return this.matchesReceipt(receipt, fingerprint) ? this.recover(provider,jobId) : conflict;
     }
     const startedMs = Date.now();
     const startedAt = new Date(startedMs).toISOString();
@@ -158,14 +195,18 @@ export class JobManager {
     };
     record.done = Promise.resolve()
       .then(() => run(controller.signal))
-      .catch(() => ({status: 'local_error', mode}))
+      .catch(() => ({status: 'local_error', mode, dispatched: false}))
       .then(result => {
         record.status = 'done';
         record.result = result;
         record.finishedAt = new Date().toISOString();
         record.elapsedMs = Date.now() - startedMs;
-        const meta = {resultStatus:/^[a-z_]+$/.test(result?.status) ? result.status : 'local_error',
-          runId:uuid.test(result?.runId) ? result.runId : undefined,sessionId:uuid.test(result?.sessionId) ? result.sessionId : undefined};
+        const meta = {
+          resultStatus:/^[a-z_]+$/.test(result?.status) ? result.status : 'local_error',
+          ...(typeof result?.dispatched === 'boolean' ? {dispatched: result.dispatched} : {}),
+          runId:uuid.test(result?.runId) ? result.runId : undefined,
+          sessionId:uuid.test(result?.sessionId) ? result.sessionId : undefined
+        };
         const temp = receipt+'.'+randomUUID()+'.tmp';
         try {
           writeFileSync(temp,JSON.stringify(meta),{flag:'wx',mode:0o600});
@@ -174,7 +215,7 @@ export class JobManager {
         finally {try {rmSync(temp,{force:true});} catch { /* Preserve completed result in memory. */ }}
         this.prune();
       });
-    this.jobs.set(jobId, record);
+    this.jobs.set(this.jobKey(provider, jobId), record);
     this.prune();
     return {status: 'running' as const, jobId, provider, mode, startedAt, timeoutMs, accepted: true as const};
   }
@@ -199,7 +240,7 @@ export class JobManager {
       return {status: 'ok' as const, jobs: items};
     }
 
-    const job = this.jobs.get(req.jobId!.toLowerCase());
+    const job = this.jobs.get(this.jobKey(provider, req.jobId!.toLowerCase()));
     if (!job || job.provider !== provider) return this.recover(provider,req.jobId!);
 
     if (req.action === 'status') return this.snapshot(job);

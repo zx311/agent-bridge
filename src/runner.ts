@@ -12,16 +12,32 @@ export function childEnv(chain: string) {
 }
 
 export async function terminateTree(child: ChildProcess) {
-  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+  if (!child.pid) return;
+  const alive = child.exitCode === null && child.signalCode === null;
   if (process.platform !== 'win32') {
-    try {process.kill(-child.pid,'SIGKILL');} catch (error) {if (error.code !== 'ESRCH') throw error;}
+    if (alive) {
+      try {process.kill(-child.pid,'SIGKILL');} catch (error) {if (error.code !== 'ESRCH') throw error;}
+    }
     return;
   }
-  const killer = spawn(path.join(process.env.SystemRoot!, 'System32', 'taskkill.exe'),
+  if (!alive) return;
+  const sysRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+  const killer = spawn(path.join(sysRoot, 'System32', 'taskkill.exe'),
     ['/PID', String(child.pid), '/T', '/F'], {windowsHide:true, stdio:'ignore'});
   await new Promise<void>((resolve,reject) => {
-    killer.once('error',reject);
-    killer.once('close',code => code && child.exitCode === null && child.signalCode === null ? reject(Error('cleanup_failed')) : resolve());
+    let settled = false;
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err); else resolve();
+    };
+    const timer = setTimeout(() => {
+      try { killer.kill(); } catch {}
+      finish(child.exitCode === null && child.signalCode === null ? Error('cleanup_failed') : undefined);
+    }, 5000);
+    killer.once('error', err => finish(err));
+    killer.once('close', code => finish(code && child.exitCode === null && child.signalCode === null ? Error('cleanup_failed') : undefined));
   });
 }
 export async function run(exe: string, args: string[], input: string, cwd: string, env: NodeJS.ProcessEnv, timeout: number, signal?: AbortSignal,
@@ -33,10 +49,19 @@ export async function run(exe: string, args: string[], input: string, cwd: strin
   let reason = '', size = 0;
   const stdout: Buffer[] = [], stderr: Buffer[] = [];
   let cleanup: Promise<void> = Promise.resolve();
+  let forceClose: (() => void) | undefined;
   function stop(why: string) {
     if (reason || !child.pid) return;
     reason = why;
-    cleanup = terminateTree(child).catch(() => {reason='cleanup_failed'; child.kill();});
+    cleanup = terminateTree(child)
+      .catch(() => {reason='cleanup_failed'; try { child.kill(); } catch {}})
+      .finally(() => {
+        // Detach stdio pipes after tree termination so orphaned grandchildren holding handles cannot deadlock run().
+        try { child.stdin.destroy(); } catch {}
+        try { child.stdout.destroy(); } catch {}
+        try { child.stderr.destroy(); } catch {}
+        forceClose?.();
+      });
   }
   for (const [name, stream, chunks] of [['stdout',child.stdout,stdout],['stderr',child.stderr,stderr]] as const) {
     const decoder = stopOnLine ? new StringDecoder('utf8') : undefined;
@@ -62,7 +87,21 @@ export async function run(exe: string, args: string[], input: string, cwd: strin
   child.stdin.on('error',()=>{});
   try {
     const closed = new Promise<number|null>((resolve,reject)=>{
-      child.once('error',reject); child.once('close',resolve);
+      let settled = false;
+      let grace: NodeJS.Timeout | undefined;
+      const done = (code: number | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(grace);
+        resolve(code);
+      };
+      forceClose = () => {
+        if (settled) return;
+        grace = setTimeout(() => done(child.exitCode), 1500);
+        grace.unref();
+      };
+      child.once('error', err => { if (!settled) { settled = true; clearTimeout(grace); reject(err); } });
+      child.once('close', done);
     });
     if (acceptInit) {
       let offset = 0;
@@ -95,9 +134,10 @@ export function failure(message: string) {
 }
 
 const probes = new Map<string, {mtime: number; until: number}>();
-export async function preflight(exe: string, cwd: string, deadline: number, signal?: AbortSignal, invoke = run) {
+export async function preflight(exe: string, cwd: string, deadline: number, signal?: AbortSignal, invoke = run, authMode: 'chatgpt' | 'any' = 'chatgpt') {
   const {mtimeMs} = await stat(exe);
-  const cached = probes.get(exe);
+  const cacheKey = exe + ':' + authMode;
+  const cached = probes.get(cacheKey);
   if (cached?.mtime === mtimeMs && cached.until > Date.now()) return;
   const probe = async (args: string[]) => {
     const result = await invoke(exe, args, '', cwd, childEnv('antigravity>codex'), Math.min(15000, deadline - Date.now()), signal);
@@ -105,11 +145,12 @@ export async function preflight(exe: string, cwd: string, deadline: number, sign
     return result;
   };
   const auth = await probe(['login', 'status']);
-  if (auth.exitCode !== 0 || !/^Logged in using ChatGPT\s*$/im.test(auth.stdout + '\n' + auth.stderr))
+  const authPattern = authMode === 'any' ? /^Logged in using (?:ChatGPT|an API key)\s*$/im : /^Logged in using ChatGPT\s*$/im;
+  if (auth.exitCode !== 0 || !authPattern.test(auth.stdout + '\n' + auth.stderr))
     throw Error('chatgpt_login_required');
   const help = await probe(['exec', '--help']);
   const required = ['--sandbox','--ignore-user-config','--ignore-rules','--json','--output-schema','--ephemeral'];
   if (help.exitCode !== 0 || required.some(flag => !(help.stdout + help.stderr).includes(flag)))
     throw Error('unsupported_cli');
-  probes.set(exe, {mtime: mtimeMs, until: Date.now() + 60000});
+  probes.set(cacheKey, {mtime: mtimeMs, until: Date.now() + 60000});
 }
