@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>Local Agent Bridge — 控制面板</title>
+  <title>AgyDex — 控制面板</title>
   <style>
     :root {
       color-scheme: dark;
@@ -691,13 +691,13 @@
 <body>
   <main class="connection-notice" id="connection-notice" hidden>
     <h1 tabindex="-1">控制面板连接已断开</h1>
-    <p>在当前对话中说「打开 Bridge 控制面板」，即可重新启动服务并更新这个标签。</p>
+    <p>在当前对话中说「打开 AgyDex 控制面板」，即可重新启动服务并更新这个标签。</p>
     <button type="button" class="btn" id="btn-retry-connection">重试当前地址</button>
   </main>
   <div class="shell" id="dashboard-shell">
     <header class="app-topbar">
       <div class="app-context">
-        <h1><button type="button" class="app-brand" id="btn-home">Local Agent Bridge</button></h1>
+        <h1><button type="button" class="app-brand" id="btn-home">AgyDex</button></h1>
         <span class="muted" id="tx-home-cue">委派子对话</span>
         <button type="button" class="btn small" id="btn-back-home" hidden>← 返回对话</button>
       </div>
@@ -735,7 +735,7 @@
         </div>
         <div class="panel">
           <div class="panel-head">
-            <span>Bridge 版本 <strong class="mono" id="bridge-version">…</strong></span>
+            <span>AgyDex 版本 <strong class="mono" id="bridge-version">…</strong></span>
             <button type="button" class="btn small" id="btn-check-update">检查更新</button>
           </div>
           <div class="panel-body" id="release-result" hidden>
@@ -746,7 +746,7 @@
             </div>
             <p class="muted release-instructions" id="release-managed-help" hidden>
               等委派结束后退出 Codex、Antigravity 和单独打开的控制面板，再把下面的命令粘贴到 PowerShell。
-              <code class="mono release-command" id="release-command">node --experimental-strip-types "$env:LOCALAPPDATA\LocalAgentBridge\install\launcher.mjs" setup update --apply</code>
+              <code class="mono release-command" id="release-command">node --experimental-strip-types "$env:LOCALAPPDATA\AgyDex\install\launcher.mjs" setup update --apply</code>
             </p>
           </div>
         </div>
@@ -1045,7 +1045,7 @@
           const res = await fetch(location.pathname, {
             method: 'HEAD', cache: 'no-store', signal: AbortSignal.timeout(2500)
           });
-          if (!res.ok || res.headers.get('X-Local-Agent-Bridge') !== 'dashboard') showDisconnected();
+          if (!res.ok || res.headers.get('X-AgyDex') !== 'dashboard') showDisconnected();
           else if (!connectionNotice.hidden) location.reload();
         } catch {
           showDisconnected();
@@ -1305,7 +1305,7 @@
         const runner = typeof nodeExe === 'string' && nodeExe.trim()
           ? `& '${nodeExe.replaceAll("'", "''")}'`
           : 'node';
-        return `${runner} --experimental-strip-types "$env:LOCALAPPDATA\\LocalAgentBridge\\install\\launcher.mjs" setup update --apply`;
+        return `${runner} --experimental-strip-types "$env:LOCALAPPDATA\\AgyDex\\install\\launcher.mjs" setup update --apply`;
       }
 
       async function loadBridgeVersion() {
@@ -2078,7 +2078,7 @@
           if (!items.length) {
             listEl.replaceChildren(el('div', {class: 'empty', text: hasRunningSessions
               ? '子代理正在启动新会话，稍后自动显示…'
-              : '暂无匹配的 Bridge 委派子对话记录。'}));
+              : '暂无匹配的 AgyDex 委派子对话记录。'}));
             scheduleTranscriptPoll();
             return;
           }

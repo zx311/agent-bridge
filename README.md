@@ -1,4 +1,4 @@
-# Local Agent Bridge
+# AgyDex
 
 **English** | [中文](README.zh-CN.md)
 
@@ -15,7 +15,7 @@ Ask in plain language from either client, and it automatically delegates the tas
 
 ## 💬 Example Prompts
 
-Just ask naturally in chat:
+Just ask naturally in **Codex** or **Antigravity**:
 
 ### Code & Testing
 
@@ -38,7 +38,7 @@ Just ask naturally in chat:
 
 ### Sessions & Dashboard
 
-- "Open the Bridge dashboard."
+- "Open the AgyDex dashboard."
 - "Reset the Codex delegated session for this project and start a fresh conversation."
 - "Ask Codex for a one-off review with high reasoning effort without affecting this project's ongoing session."
 
@@ -64,7 +64,7 @@ Just ask naturally in chat:
 
 ### 2. Download & Install
 
-Download the latest Windows ZIP from [GitHub Releases](https://github.com/zx311/agent-bridge/releases/latest) and extract it. Open PowerShell in the extracted folder and run:
+Download the latest Windows ZIP from [GitHub Releases](https://github.com/zx311/agydex/releases/latest) and extract it. Open PowerShell in the extracted folder and run:
 
 ```powershell
 node setup.mjs doctor
@@ -73,18 +73,18 @@ node setup.mjs init
 
 Once the check passes, **reopen Codex and Antigravity** and you are ready to go.
 
-> Configuration and session data are stored in `%LOCALAPPDATA%\LocalAgentBridge\config.local.json`. Setup pins your current Node 22+ executable path automatically, so switching Node versions later with tools like `nvm` won't break either client.
+> Configuration and session data are stored in `%LOCALAPPDATA%\AgyDex\config.local.json`. Setup pins your current Node 22+ executable path automatically, so switching Node versions later with tools like `nvm` won't break either client.
 
 ## 🖥️ Local Dashboard
 
-The first time you delegate a task, Bridge returns a local dashboard link. You can also say "Open the Bridge dashboard" in chat at any time.
+The first time you delegate a task, AgyDex returns a local dashboard link. You can also say "Open the AgyDex dashboard" in chat at any time.
 
 | Tab | What You Can Do |
 | :--- | :--- |
 | **Delegations** | View full cross-agent transcripts, models used, reasoning effort, and context usage. |
 | **Settings** | Switch default models and reasoning effort, configure dashboard launch behavior, and edit cross-project preferences. |
 | **Sessions** | Inspect project session bindings and reset a project's delegated context in one click. |
-| **Environment & Version** | Check your Bridge version, look for updates, inspect dependencies, and clear stale locks. |
+| **Environment & Version** | Check your AgyDex version, look for updates, inspect dependencies, and clear stale locks. |
 | **Logs** | View run timestamps and statuses (metadata only—**prompts and replies are never saved**). |
 
 ## 🔒 Privacy & Security
@@ -99,33 +99,33 @@ The first time you delegate a task, Bridge returns a local dashboard link. You c
 You can check for updates and copy the upgrade command from **Settings → Environment & Version** in the dashboard, or run these commands in PowerShell (close Codex, Antigravity, and any standalone dashboard before updating or rolling back):
 
 ```powershell
-$bridge = Join-Path $env:LOCALAPPDATA 'LocalAgentBridge\install\launcher.mjs'
+$agydex = Join-Path $env:LOCALAPPDATA 'AgyDex\install\launcher.mjs'
 
 # Check current version / check for updates
-node --experimental-strip-types $bridge setup version
-node --experimental-strip-types $bridge setup update
+node --experimental-strip-types $agydex setup version
+node --experimental-strip-types $agydex setup update
 
 # Install update (verifies release signature; reopen both clients afterward)
-node --experimental-strip-types $bridge setup update --apply
+node --experimental-strip-types $agydex setup update --apply
 
 # Roll back to the previous version
-node --experimental-strip-types $bridge setup rollback
+node --experimental-strip-types $agydex setup rollback
 
 # Uninstall both client integrations
-node --experimental-strip-types $bridge setup uninstall
+node --experimental-strip-types $agydex setup uninstall
 
 # Open the dashboard manually
-node --experimental-strip-types $bridge dashboard
+node --experimental-strip-types $agydex dashboard
 ```
 
 ## ❓ FAQ
 
 **1. The dashboard says disconnected after I start a new chat.**  
-The dashboard shuts down with the previous chat session. Just say "Open the Bridge dashboard" in your new chat, or launch it manually in PowerShell:
+The dashboard shuts down with the previous chat session. Just say "Open the AgyDex dashboard" in your new chat, or launch it manually in PowerShell:
 
 ```powershell
-$bridge = Join-Path $env:LOCALAPPDATA 'LocalAgentBridge\install\launcher.mjs'
-node --experimental-strip-types $bridge dashboard
+$agydex = Join-Path $env:LOCALAPPDATA 'AgyDex\install\launcher.mjs'
+node --experimental-strip-types $agydex dashboard
 ```
 
 (If you installed from source, run `node dashboard.mjs` inside the repository folder.)

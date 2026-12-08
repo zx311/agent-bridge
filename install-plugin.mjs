@@ -12,7 +12,7 @@ if (!['check', 'install', 'uninstall'].includes(action)) {
   process.exit(1);
 }
 
-const pluginId = 'local-codex-bridge';
+const pluginId = 'agydex';
 const pluginPath = ['.gemini', 'config', 'plugins', pluginId];
 const pluginDir = path.join(os.homedir(), ...pluginPath);
 const agentSource = path.join(root, '.agents', 'agents', 'sub-codex.md');
@@ -22,13 +22,13 @@ const pkgVersion = JSON.parse(await fs.readFile(path.join(root, 'package.json'),
 
 const pluginManifest = JSON.stringify({
   name: pluginId,
-  displayName: 'Local Codex Bridge',
+  displayName: 'AgyDex',
   version: pkgVersion,
-  description: 'Local Antigravity-Codex MCP bridge and independent read-only sub-codex subagent reusing existing subscriptions.',
+  description: 'AgyDex local Antigravity-Codex MCP bridge and independent read-only sub-codex subagent reusing existing subscriptions.',
   suggestedPrompts: [
     '用 ask_codex 分析当前项目的关键模块并在当前对话内保持 1:1 续聊',
     '派 sub-codex 子 Agent 独立盲审这次改动',
-    '用 codex_session 查看或重置当前对话的 Codex 会话绑定'
+    '打开 AgyDex 控制面板'
   ]
 }, null, 2) + '\n';
 
@@ -43,9 +43,9 @@ const mcpConfig = JSON.stringify({
 }, null, 2) + '\n';
 
 const pluginReadme = [
-  '# Local Codex Bridge Plugin',
+  '# AgyDex Plugin',
   '',
-  'Bundles the local `local-codex-bridge` MCP server (`ask_codex`, `codex_session`, `codex_job`, `review_codex`, `open_dashboard`) and the global `sub-codex` read-only subagent.',
+  'Bundles the local `agydex` MCP server (`ask_codex`, `codex_session`, `codex_job`, `review_codex`, `open_dashboard`) and the global `sub-codex` read-only subagent.',
   '',
   isManaged(root) ? `Install root: \`${installRoot()}\`` : `Source repository: \`${root}\``
 ].join('\n') + '\n';

@@ -1,4 +1,4 @@
-# Local Agent Bridge
+# AgyDex
 
 [English](README.md) | **中文**
 
@@ -15,7 +15,7 @@
 
 ## 💬 使用样例
 
-直接在对话框里像平时聊天一样提需求即可：
+直接在 **Codex** 或 **Antigravity** 的对话框里像平时聊天一样提需求即可：
 
 ### 代码与测试
 
@@ -38,7 +38,7 @@
 
 ### 管理会话与控制面板
 
-- 「帮我打开 Bridge 控制面板。」
+- 「帮我打开 AgyDex 控制面板。」
 - 「重置当前项目的 Codex 委派会话，重新开始一个干净的新对话。」
 - 「这次让 Codex 用高推理强度做一次临时评审，不要影响当前项目的续聊记录。」
 
@@ -64,7 +64,7 @@
 
 ### 2. 下载并安装
 
-前往 [GitHub Releases](https://github.com/zx311/agent-bridge/releases/latest) 下载最新的 Windows 压缩包并解压。在解压目录打开 PowerShell，依次运行：
+前往 [GitHub Releases](https://github.com/zx311/agydex/releases/latest) 下载最新的 Windows 压缩包并解压。在解压目录打开 PowerShell，依次运行：
 
 ```powershell
 node setup.mjs doctor
@@ -73,11 +73,11 @@ node setup.mjs init
 
 看到检查通过后，**重新打开 Codex 和 Antigravity** 即可开始使用。
 
-> 配置文件与会话数据保存在 `%LOCALAPPDATA%\LocalAgentBridge\config.local.json`。安装时会自动锁定当前 Node 22+ 路径，之后用 `nvm` 切换 Node 版本也不影响使用。
+> 配置文件与会话数据保存在 `%LOCALAPPDATA%\AgyDex\config.local.json`。安装时会自动锁定当前 Node 22+ 路径，之后用 `nvm` 切换 Node 版本也不影响使用。
 
 ## 🖥️ 本地控制面板
 
-首次发起协作时，Bridge 会自动给出一个本地控制面板链接，你也可以随时在对话里说「打开 Bridge 控制面板」。
+首次发起协作时，AgyDex 会自动给出一个本地控制面板链接，你也可以随时在对话里说「打开 AgyDex 控制面板」。
 
 | 功能页 | 你可以做什么 |
 | :--- | :--- |
@@ -99,33 +99,33 @@ node setup.mjs init
 在控制面板的「设置 → 环境与版本」可直接检查新版本并复制升级命令。也可以在 PowerShell 中手动操作（执行更新或回滚前，请先退出 Codex、Antigravity 和独立控制面板）：
 
 ```powershell
-$bridge = Join-Path $env:LOCALAPPDATA 'LocalAgentBridge\install\launcher.mjs'
+$agydex = Join-Path $env:LOCALAPPDATA 'AgyDex\install\launcher.mjs'
 
 # 查看当前版本 / 检查更新
-node --experimental-strip-types $bridge setup version
-node --experimental-strip-types $bridge setup update
+node --experimental-strip-types $agydex setup version
+node --experimental-strip-types $agydex setup update
 
 # 安装更新（自动校验签名，完成后重新打开两端客户端）
-node --experimental-strip-types $bridge setup update --apply
+node --experimental-strip-types $agydex setup update --apply
 
 # 回滚到上一个版本
-node --experimental-strip-types $bridge setup rollback
+node --experimental-strip-types $agydex setup rollback
 
 # 卸载双端集成
-node --experimental-strip-types $bridge setup uninstall
+node --experimental-strip-types $agydex setup uninstall
 
 # 手动打开控制面板
-node --experimental-strip-types $bridge dashboard
+node --experimental-strip-types $agydex dashboard
 ```
 
 ## ❓ 常见问题
 
 **1. 重开对话后，之前的控制面板页面显示断开了？**  
-控制面板会随当前对话一起关闭。在新对话里说一句「打开 Bridge 控制面板」，或在 PowerShell 中手动启动即可：
+控制面板会随当前对话一起关闭。在新对话里说一句「打开 AgyDex 控制面板」，或在 PowerShell 中手动启动即可：
 
 ```powershell
-$bridge = Join-Path $env:LOCALAPPDATA 'LocalAgentBridge\install\launcher.mjs'
-node --experimental-strip-types $bridge dashboard
+$agydex = Join-Path $env:LOCALAPPDATA 'AgyDex\install\launcher.mjs'
+node --experimental-strip-types $agydex dashboard
 ```
 
 （如果是从源码目录安装，直接在项目目录运行 `node dashboard.mjs` 即可。）

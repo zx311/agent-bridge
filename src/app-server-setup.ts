@@ -20,7 +20,7 @@ interface SetupOptions {
 }
 
 export function defaultAppServerHome(state?: string) {
-  const base = state ?? (process.env.LOCALAPPDATA ? stateDir() : path.join(os.homedir(),'.local-agent-bridge'));
+  const base = state ?? (process.env.LOCALAPPDATA ? stateDir() : path.join(os.homedir(),'.agydex'));
   return path.join(base,'codex-app-server');
 }
 
@@ -73,7 +73,7 @@ async function setupWindowsSandbox(cli: string, home: string, env: NodeJS.Proces
     const transport = client = connect(cli,args,home,env);
     const readiness = () => transport.request('windowsSandbox/readiness',undefined);
     const initial = await transport.bounded(Date.now()+8000,signal,async () => {
-      const hello = await transport.request('initialize',{clientInfo:{name:'local-agent-bridge',version},capabilities:{experimentalApi:true}});
+      const hello = await transport.request('initialize',{clientInfo:{name:'agydex',version},capabilities:{experimentalApi:true}});
       if (typeof hello?.userAgent !== 'string') throw Error(readinessUnavailable);
       transport.notify('initialized');
       return readiness();

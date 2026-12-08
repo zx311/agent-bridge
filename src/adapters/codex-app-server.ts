@@ -91,7 +91,7 @@ export class AppServerAdapter implements CodexAdapter {
     const client = this.client!;
     await client.bounded(Math.min(deadline,Date.now()+8000),signal,async () => {
       if (fresh) {
-        const hello = await client.request('initialize',{clientInfo:{name:'local-agent-bridge',version:bridgeVersion},capabilities:{experimentalApi:true}});
+        const hello = await client.request('initialize',{clientInfo:{name:'agydex',version:bridgeVersion},capabilities:{experimentalApi:true}});
         if (typeof hello?.userAgent !== 'string') throw Error('unsupported_app_server');
         client.notify('initialized');
       }

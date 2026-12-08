@@ -44,7 +44,7 @@ test('release provenance rejects an untracked file', async t => {
 test('updates use stable GitHub releases and require both assets for a newer version', async () => {
   const assets = [bundleName, signatureName].map(name => ({name}));
   const github = async url => {
-    assert.equal(url, 'https://api.github.com/repos/zx311/agent-bridge/releases/latest');
+    assert.equal(url, 'https://api.github.com/repos/zx311/agydex/releases/latest');
     return Response.json({tag_name: 'v0.9.0', assets});
   };
   assert.deepEqual(await checkForRelease('0.2.0', github), {current: '0.2.0', latest: '0.9.0', updateAvailable: true});
@@ -58,7 +58,7 @@ test('updates use stable GitHub releases and require both assets for a newer ver
 test('signed Windows installs keep a stable launcher and config across upgrade and rollback', {timeout: 25_000}, async t => {
   const base = await fs.mkdtemp(path.join(os.tmpdir(), 'bridge release '));
   t.after(() => fs.rm(base, {recursive: true, force: true}));
-  const root = path.join(base, 'LocalAgentBridge', 'install');
+  const root = path.join(base, 'AgyDex', 'install');
   const config = path.join(path.dirname(root), 'config.local.json');
   const launcher = path.join(root, 'launcher.mjs');
   const bundles = path.join(root, 'bundles');
@@ -69,7 +69,7 @@ test('signed Windows installs keep a stable launcher and config across upgrade a
   const originalAgent = payload.get(agent);
   const signed = (version: string) => {
     const files = new Map(payload);
-    files.set('package.json', Buffer.from(JSON.stringify({name: 'local-agent-bridge', type: 'module', version})));
+    files.set('package.json', Buffer.from(JSON.stringify({name: 'agydex', type: 'module', version})));
     return makeBundle(version, files, privateKey);
   };
   const first = signed('0.1.0');
@@ -88,12 +88,12 @@ test('signed Windows installs keep a stable launcher and config across upgrade a
   assert.deepEqual(await fs.readFile(path.join(bundles, '0.1.0.sig')), signature);
   assert.equal(execFileSync(process.execPath, [...nodeFlags, launcher, 'setup', 'version'], {env, encoding: 'utf8'}).trim(), '0.1.0');
   await fs.writeFile(config, '{ "adapter": "exec" }');
-  const plugin = path.join(base, '.gemini', 'config', 'plugins', 'local-codex-bridge');
+  const plugin = path.join(base, '.gemini', 'config', 'plugins', 'agydex');
   const pluginAgent = path.join(plugin, 'agents', 'sub-codex.md');
   await fs.mkdir(path.dirname(pluginAgent), {recursive: true});
   await fs.writeFile(pluginAgent, originalAgent);
   const pluginManifest = path.join(plugin, 'plugin.json');
-  await fs.writeFile(pluginManifest, JSON.stringify({name: 'local-codex-bridge', version: '0.1.0'}) + '\n');
+  await fs.writeFile(pluginManifest, JSON.stringify({name: 'agydex', version: '0.1.0'}) + '\n');
   await fs.writeFile(path.join(plugin, 'mcp_config.json'), JSON.stringify({mcpServers: {codex: {args: [...nodeFlags, launcher]}}}));
 
   // Leading flags before maintenance subcommand must not self-lock via a running lease.

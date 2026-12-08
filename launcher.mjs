@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 
-export const installRoot = () => path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'LocalAgentBridge', 'install');
+export const installRoot = () => path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'AgyDex', 'install');
 export function resolvedNodeExe(exe = process.execPath) {
   try { return realpathSync.native(exe); }
   catch {
@@ -31,7 +31,7 @@ async function rootKey(root) {
 }
 
 function leaseEndpoint(key, id) {
-  return (process.platform === 'win32' ? '\\\\.\\pipe\\LocalAgentBridge-lease-' : '\0LocalAgentBridge-lease-') + key + '-' + id;
+  return (process.platform === 'win32' ? '\\\\.\\pipe\\AgyDex-lease-' : '\0AgyDex-lease-') + key + '-' + id;
 }
 
 async function leaseAlive(endpoint) {
@@ -55,7 +55,7 @@ export async function readVersion(root) {
 
 export async function withInstallLock(root, work) {
   const key = await rootKey(root);
-  const endpoint = (process.platform === 'win32' ? '\\\\.\\pipe\\LocalAgentBridge-install-' : '\0LocalAgentBridge-install-') + key;
+  const endpoint = (process.platform === 'win32' ? '\\\\.\\pipe\\AgyDex-install-' : '\0AgyDex-install-') + key;
   const gate = net.createServer(socket => socket.destroy());
   await new Promise((resolve, reject) => {
     gate.once('error', error => reject(error.code === 'EADDRINUSE' || error.code === 'EACCES' ? Error('install_busy_retry') : error));

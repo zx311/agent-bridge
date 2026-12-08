@@ -26,10 +26,10 @@ const reviewBase = {type:'string',description:'Optional review-only baseline com
 const hostGuidance = `Keep 1:1 host-to-child binding: pass the current host conversation UUID as conversationId (in Antigravity use your Conversation ID; otherwise generate one fresh UUID per host conversation and reuse it only within that conversation, never reusing another conversation's ID from list or any shared project ID); pass newSession: true or ephemeral: true only when the user explicitly requests a new child session. Before drafting input, budget 3000 Unicode code points (hard max ${MAX_DELEGATION_INPUT_CHARS}); shorten or split independent deliverables if exceeded, and keep each write step tightly scoped (avoid bundling multiple large file rewrites into one turn) to limit polling and rework. For authorized delegations, turn the user's natural-language request into a brief yourself with one owner per deliverable and check; state concrete syntax, compatibility, and style constraints up front, assign only checks runnable in the child's sandbox (keep host-only runtimes/linters on the host and mark them host-owned), and omit host prompts and project rule text. For multi-deliverable requests, post a short plan, delegate one step at a time, inspect actual results (prefer git diff over re-reading whole files, and run linters in error-only/quiet mode on noisy legacy files), post 1-2 sentences in the user chat with outcome/verification or blocker before starting the next step, reuse the original requestKey on lost replies, pause dependent steps on failure, and finish with one summary.`;
 const stagedReview = 'The parent host plans stages and posts user updates; return this single review step result.';
 const dashboardGuidance = (mode: AutoOpenDashboard) => mode === 'off'
-  ? 'Use open_dashboard when the user asks to view the local dashboard.'
+  ? 'Use open_dashboard when the user asks to view the AgyDex local dashboard.'
   : mode === 'browser'
-    ? `When a project delegation returns dashboard.url or open_dashboard returns url, navigate to that loopback URL in the built-in side-panel browser (reuse 127.0.0.1 tab at pathname ${dashboardPath}). Only navigate; do not inspect dashboard content. If unavailable, offer the link.`
-    : `When a project delegation returns dashboard.url or open_dashboard returns url, share that loopback link with the user (do not auto-launch browser automation unless requested; if opening in the built-in side-panel browser, reuse 127.0.0.1 tab at pathname ${dashboardPath}).`;
+    ? `When a project delegation returns dashboard.url or open_dashboard returns url (for example when the user asks to open the AgyDex dashboard), navigate to that loopback URL in the built-in side-panel browser (reuse 127.0.0.1 tab at pathname ${dashboardPath}). Only navigate; do not inspect dashboard content. If unavailable, offer the link.`
+    : `When a project delegation returns dashboard.url or open_dashboard returns url (for example when the user asks to open the AgyDex dashboard), share that loopback link with the user (do not auto-launch browser automation unless requested; if opening in the built-in side-panel browser, reuse 127.0.0.1 tab at pathname ${dashboardPath}).`;
 const jobSchema = {
   type:'object',additionalProperties:false,required:['action'],properties:{
     action:{type:'string',enum:['status','wait','join','cancel','list']},
@@ -40,7 +40,7 @@ const jobSchema = {
 const reviewModes = ['ask','analyze','plan','review'];
 const dashboardTool = {
   name:'open_dashboard',
-  description:`Start or reuse the local Web Dashboard (127.0.0.1${dashboardPath}) for settings, bindings, and read-only transcripts.`,
+  description:`Start or reuse the local AgyDex Web Dashboard (127.0.0.1${dashboardPath}) when the user asks to open the AgyDex or bridge dashboard, settings, bindings, or read-only transcripts.`,
   inputSchema:{type:'object',additionalProperties:false,properties:{}}
 };
 const codexSessionTool = {
@@ -172,7 +172,7 @@ export function serve(input = process.stdin, output = process.stdout, ask = dele
         const dashMode = resolveAutoDashboard();
         return reply({
           protocolVersion:versions.includes(params?.protocolVersion) ? params.protocolVersion : versions[0],
-          capabilities:{tools:{}},serverInfo:{name:'local-codex-bridge',version:bridgeVersion},
+          capabilities:{tools:{}},serverInfo:{name:'agydex',version:bridgeVersion},
           instructions:[hostGuidance, ...(reverse ? [] : [stagedReview]), dashboardGuidance(dashMode)].join(' ')
         });
       }
